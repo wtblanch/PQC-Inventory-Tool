@@ -2,9 +2,11 @@
 
 ## Supported operating boundary
 
-Version 0.3.0 is a hardened read-only inventory release candidate, not a compliance scanner or a certification of quantum safety. Its production profile collects local UTF-8 pattern observations and selected Azure Resource Graph metadata, then writes reports. It does not inspect live TLS handshakes, enumerate Key Vault keys, resolve dependency/data flow, or confirm that matched code executes.
+Version 0.4.0 is a hardened read-only inventory and migration-planning release candidate, not a compliance scanner or a certification of quantum safety. Its production profile collects local UTF-8 pattern observations and selected Azure Resource Graph metadata, then writes reports. It does not inspect live TLS handshakes, enumerate Key Vault keys, resolve dependency/data flow, or confirm that matched code executes.
 
 Experimental remediation is outside this profile, disabled by default, and never executed by Python. Keep that flag disabled in inventory automation. Existing scripts and rollback states from earlier runs remain historical artifacts, not authorization to change anything.
+
+The separate `pqc_migrations.py` helper exports plans without executing changes. Its capability checks and disposable crypto canaries require `--execute`; its TLS probe additionally requires an explicit authorized DNS hostname. Scanning never invokes the helper. A successful canary/probe is not permission to deploy or a finding that the application/service is migrated.
 
 ## Prepare an inventory run
 
@@ -45,6 +47,6 @@ These are acceptance criteria, **not a record of completed live checks**. Until 
 
 ## Change and release discipline
 
-Pin a tested commit, retain its CI results and rerun offline validation after rule, evidence, pagination, output-schema or launcher changes. Consumers should check `schema_version` and reject unsupported versions rather than silently interpreting new contracts. Version 0.3.0 writes schema 2.1; its verification command intentionally accepts that schema only.
+Pin a tested commit, retain its CI results and rerun offline validation after rule, evidence, pagination, output-schema or launcher changes. Consumers should check `schema_version` and reject unsupported versions rather than silently interpreting new contracts. Version 0.4.0 writes schema 2.2; its verification and migration-planning commands accept manifest-backed schema 2.1 and 2.2 inventories. Candidate guidance is regenerated from the local catalog, not executed from report content.
 
 Budget checks are cooperative between operations, not a hard real-time guarantee for blocked OS calls, report rendering or process cleanup. File identity/time checks and link exclusions reduce accidental filesystem races but are not a hostile-filesystem sandbox. Resource Graph can lag, return permission-filtered results, or change between pages. Document these limitations alongside any production decision.

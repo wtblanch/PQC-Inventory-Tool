@@ -15,6 +15,8 @@ findings.json
 report.md
 report.html
 report-manifest.json
+migration-plan.json
+migration-plan.md
 .pqc-inventory.lock
 scripts/
 *.state.json

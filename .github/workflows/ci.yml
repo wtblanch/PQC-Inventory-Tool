@@ -44,3 +44,6 @@ jobs:
           python -B pqc_inventory.py --version
           python -B pqc_inventory.py scan --help
           python -B pqc_inventory.py verify --help
+          python -B pqc_migrations.py --help
+          python -B pqc_migrations.py plan --help
+          python -B pqc_migrations.py probe-tls --help

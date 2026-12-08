@@ -21,8 +21,11 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
-VERSION = "0.3.0"
-SCHEMA_VERSION = "2.1"
+from pqc_migrations import migration_plan
+
+VERSION = "0.4.0"
+SCHEMA_VERSION = "2.2"
+SUPPORTED_REPORT_SCHEMAS = ("2.1", SCHEMA_VERSION)
 UUID_PATTERN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 MAX_FILE_BYTES = 2_000_000
 MAX_AZURE_PAGES = 100
@@ -165,7 +168,7 @@ def _azure_cli_command():
     return [str(path)]
 
 
-def _run_bounded_command(command, timeout):
+def _run_bounded_command(command, timeout, *, label="Azure CLI"):
     """Drain both pipes with fixed memory bounds; never include raw output in errors."""
     buffers = [bytearray(), bytearray()]
     exceeded = threading.Event()
@@ -211,7 +214,7 @@ def _run_bounded_command(command, timeout):
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
-            raise RuntimeError("Azure CLI collection request timed out; no success is assumed") from None
+            raise RuntimeError(f"{label} request timed out; no success is assumed") from None
         except KeyboardInterrupt:
             process.kill()
             process.wait()
@@ -220,16 +223,16 @@ def _run_bounded_command(command, timeout):
             for worker in workers:
                 worker.join(timeout=5)
         if any(worker.is_alive() for worker in workers):
-            raise RuntimeError("Azure CLI output streams did not close; collection is incomplete")
+            raise RuntimeError(f"{label} output streams did not close; collection is incomplete")
         if read_failed.is_set():
-            raise RuntimeError("Azure CLI output could not be collected")
+            raise RuntimeError(f"{label} output could not be collected")
         if exceeded.is_set():
-            raise RuntimeError("Azure CLI output exceeded its safety limit")
+            raise RuntimeError(f"{label} output exceeded its safety limit")
         try:
             stdout = buffers[0].decode("utf-8-sig")
             stderr = buffers[1].decode("utf-8", errors="replace")
         except UnicodeError:
-            raise RuntimeError("Azure CLI returned invalid UTF-8; raw response omitted") from None
+            raise RuntimeError(f"{label} returned invalid UTF-8; raw response omitted") from None
         return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
@@ -1028,7 +1031,7 @@ def verify_report(outdir):
     if (not isinstance(manifest, dict) or type(manifest.get("manifest_version")) is not int
             or manifest["manifest_version"] != 1
             or not re.fullmatch(r"[0-9a-f]{32}", str(manifest.get("run_id", "")))
-            or manifest.get("schema_version") != SCHEMA_VERSION
+            or manifest.get("schema_version") not in SUPPORTED_REPORT_SCHEMAS
             or manifest.get("collection_status") not in ("complete", "partial", "failed", "unknown")
             or not isinstance(manifest.get("files"), dict)
             or not 3 <= len(manifest["files"]) <= 4 * DEFAULT_MAX_FINDINGS + 3
@@ -1075,6 +1078,7 @@ def _write_report(findings, outdir, scope, coverage=None, *, experimental_script
             for key in ("remediate", "undo"):
                 scripts[key] = scripts[key].replace("scripts/", f"scripts/{run_id}/", 1)
         item["scripts"] = scripts
+        item["migration_plan"] = migration_plan(item)
         if not _reference_url(item.get("reference")):
             item.pop("reference", None)
         if not scripts:
@@ -1111,6 +1115,7 @@ def _write_report(findings, outdir, scope, coverage=None, *, experimental_script
             "APIM full-map writes have a residual concurrent-write race; no If-Match protection is documented for service update. SQL read/check/write is also not atomic.",
             "Only this run's linked scripts correspond to this report. Prior run directories and rollback states are retained, never silently replaced; do not use old scripts as current recommendations.",
             "Remediation is experimental and excluded from production readiness. It is not generated unless explicitly requested, and is never executed by a scan.",
+            "Migration playbooks are candidate guidance, not validated applicability or automatic conversion. Separate helper checks/canaries and endpoint probes require explicit execution; no helper is run by a scan.",
         ],
         "prioritized_next_steps": [
             "1. Resolve failed/partial collection and review exclusions before interpreting absence of findings.",
@@ -1149,6 +1154,12 @@ def _write_report(findings, outdir, scope, coverage=None, *, experimental_script
     for f in findings:
         subject = f.get("resource_id") or f"{f.get('file')}:{f.get('line')}"
         md += [f"## [{_markdown_text(f['severity'])}] {_markdown_text(f['rule'])} — {_markdown_text(subject)}", "", f"- ID: {f['id']}", f"- Source/status: {_markdown_text(f['source'])} / {_markdown_text(f['status'])}", f"- Category/purpose/confidence: {_markdown_text(f['category'])} / {_markdown_text(f['crypto_purpose'])} / {_markdown_text(f['confidence'])}", f"- Algorithm: {_markdown_text(f['algorithm'] or 'unknown/not applicable')}; column: {_markdown_text(f.get('column', 'not applicable'))}", f"- Planning: {_markdown_text(json.dumps(f['planning']))}", f"- Risk: {_markdown_text(f['risk'])}", f"- Evidence: {_markdown_text(json.dumps(f.get('evidence'), ensure_ascii=False)[:500])}", f"- Remediation: {_markdown_text(f['recommendation'])}"]
+        migration = f["migration_plan"]
+        md += ["", f"### Candidate migration: {_markdown_text(migration['title'])}", "",
+               f"- Path/kind: {migration['path_id']} / {migration['kind']}; automatic migration: false",
+               f"- Documentation checked: {migration['documentation_checked']}; applicability requires owner validation."]
+        for field in ("prerequisites", "steps", "validation", "rollback", "blockers", "helper_commands", "references"):
+            md += [f"- {_markdown_text(field)}: {_markdown_text(json.dumps(migration[field]))}"]
         if f.get("scripts"):
             md += [f"- Possible risk if run: {f['scripts']['possible_risk']}", f"- Remediation script: [{f['scripts']['remediate']}]({f['scripts']['remediate']})", f"- Undo script: [{f['scripts']['undo']}]({f['scripts']['undo']})"]
         else:
@@ -1185,7 +1196,8 @@ def _write_report(findings, outdir, scope, coverage=None, *, experimental_script
             row += f"<p><a rel='noreferrer' href='{esc(f['reference'])}'>Reference guidance</a></p>"
         row += (
             f"<details><summary>Evidence</summary><pre>{esc(json.dumps(f.get('evidence'), ensure_ascii=False, indent=2))}</pre></details>"
-            f"<details><summary>Migration planning (unknown until triaged)</summary><pre>{esc(json.dumps(f['planning'], indent=2))}</pre></details></td></tr>"
+            f"<details><summary>Migration planning (unknown until triaged)</summary><pre>{esc(json.dumps(f['planning'], indent=2))}</pre></details>"
+            f"<details><summary>Candidate migration playbook (not automatic)</summary><pre>{esc(json.dumps(f['migration_plan'], indent=2))}</pre></details></td></tr>"
         )
         rows.append(row)
     rows = "".join(rows)
