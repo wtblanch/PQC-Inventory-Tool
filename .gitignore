@@ -1,0 +1,35 @@
+# Python runtime and local environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Generated inventory reports, remediation scripts and rollback state
+pqc-report/
+azure-report/
+.pqc-inventory-output
+findings.json
+report.md
+report.html
+scripts/
+*.state.json
+*.tmp
+
+# Local credentials and key material
+.env
+.env.*
+!.env.example
+.azure/
+*.pem
+*.key
+*.pfx
+*.p12
+
+# Editor and operating-system artifacts
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
