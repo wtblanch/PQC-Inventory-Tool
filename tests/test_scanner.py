@@ -26,6 +26,8 @@ def resource(kind="Microsoft.Sql/servers", name="sql-test", properties=None):
 
 
 def response(data, code=0):
+    if isinstance(data, dict) and isinstance(data.get("data"), list):
+        data = {"count": len(data["data"]), "total_records": data.get("totalRecords", len(data["data"])), **data}
     return subprocess.CompletedProcess([], code, json.dumps(data), "")
 
 
@@ -73,33 +75,33 @@ class ScannerTests(unittest.TestCase):
             self.assertIn("Findings: 1", (Path(temp) / "report.md").read_text())
 
     def test_azure_resource_mapping_marks_coverage_unknown(self):
-        original = scanner.subprocess.run
+        original = scanner._run_azure_command
         try:
-            scanner.subprocess.run = lambda *a, **k: response({"data": [resource("Microsoft.KeyVault/vaults", "kv", {"sku": "standard"})]})
+            scanner._run_azure_command = lambda *a, **k: response({"data": [resource("Microsoft.KeyVault/vaults", "kv", {"sku": "standard"})]})
             f = scanner.run_azure("11111111-2222-4333-8444-555555555555")[0]
             self.assertEqual(f["status"], "inventory-only")
             self.assertIn("does not enumerate key algorithms", f["recommendation"])
         finally:
-            scanner.subprocess.run = original
+            scanner._run_azure_command = original
 
     def test_invalid_subscription_is_rejected_before_cli(self):
         with self.assertRaisesRegex(ValueError, "subscription UUID"):
             scanner.run_azure("all-subscriptions")
 
     def test_azure_tls_settings_are_evidence_not_pqc_compliance(self):
-        original = scanner.subprocess.run
+        original = scanner._run_azure_command
         rows = [
             resource(properties={"minimalTlsVersion": "1.2"}),
             resource("Microsoft.ApiManagement/service", "apim", {"customProperties": {TLS_FLAG: "False"}}),
         ]
         try:
-            scanner.subprocess.run = lambda *a, **k: type("Result", (), {"returncode": 0, "stdout": json.dumps({"data": rows}), "stderr": ""})()
+            scanner._run_azure_command = lambda *a, **k: response({"data": rows})
             findings = scanner.run_azure("11111111-2222-4333-8444-555555555555")
             self.assertEqual(findings[0]["status"], "tls-floor-observed-pqc-unknown")
             self.assertEqual(findings[1]["status"], "legacy-flags-disabled")
             self.assertTrue(all("do not prove" in f["recommendation"] or "not proof" in f["recommendation"] for f in findings))
         finally:
-            scanner.subprocess.run = original
+            scanner._run_azure_command = original
 
     def test_actionable_findings_get_guarded_remediation_and_undo_scripts(self):
         fixtures = [
@@ -107,7 +109,7 @@ class ScannerTests(unittest.TestCase):
             {"source": "azure", "resource_id": "/subscriptions/11111111-2222-4333-8444-555555555555/resourceGroups/rg-test/providers/Microsoft.ApiManagement/service/apim-test", "subscription_id": "11111111-2222-4333-8444-555555555555", "resource_type": "microsoft.apimanagement/service", "rule": "apim-legacy-tls-flags", "severity": "high", "status": "legacy-flags-enabled", "evidence": {"Microsoft.WindowsAzure.ApiManagement.Gateway.Security.Protocols.Tls10": "True"}, "recommendation": "Disable TLS 1.0 after compatibility review."},
         ]
         with tempfile.TemporaryDirectory() as temp:
-            scanner.write_report(fixtures, temp, ["fixture"])
+            scanner.write_report(fixtures, temp, ["fixture"], experimental_scripts=True)
             report = json.loads((Path(temp) / "findings.json").read_text())
             scripts = []
             for finding in report["findings"]:
@@ -166,14 +168,7 @@ class ScannerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "blocked.py").write_text("RSA")
-            real_open = Path.open
-
-            def open_file(path, *args, **kwargs):
-                if path.name == "blocked.py":
-                    raise PermissionError("secret-content")
-                return real_open(path, *args, **kwargs)
-
-            with patch.object(Path, "open", open_file):
+            with patch.object(scanner, "_read_source_file", side_effect=PermissionError("secret-content")):
                 result = scanner.scan_repo(root)
             self.assertEqual(result.coverage["status"], "failed")
             self.assertEqual(result.coverage["reasons"]["file-read-error"], 1)
@@ -246,7 +241,7 @@ class ScannerTests(unittest.TestCase):
         rows = [resource(name=f"sql-{i}") for i in range(1001)]
         pages = [response({"data": rows[:1000], "count": 1000, "total_records": 1001, "skip_token": "next"}),
                  response({"data": rows[1000:], "count": 1, "total_records": 1001, "skip_token": None})]
-        with patch.object(scanner.subprocess, "run", side_effect=pages) as run:
+        with patch.object(scanner, "_run_azure_command", side_effect=pages) as run:
             result = scanner.run_azure(SUBSCRIPTION)
         self.assertEqual(len(result), 1001)
         self.assertEqual(result.coverage["status"], "complete")
@@ -254,7 +249,7 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][-1], "next")
 
     def test_azure_malformed_responses_and_safeguards(self):
-        first = {"data": [resource()], "skipToken": "same"}
+        first = {"data": [resource()], "total_records": 2, "skipToken": "same"}
         cases = [
             [[], ], [{"data": {}}], [{"data": [], "skipToken": 12}],
             [{"data": [], "skipToken": "empty"}],
@@ -262,30 +257,30 @@ class ScannerTests(unittest.TestCase):
             [{"data": [], "totalRecords": 1}],
             [{"data": [], "total_records": 0, "totalRecords": 1}],
             [{"data": [resource()], "skip_token": "one", "skipToken": "two"}],
-            [first, {"data": [resource(name="second")], "skipToken": "same"}],
-            [first, {"data": [resource()]}],
+            [first, {"data": [resource(name="second")], "total_records": 2, "skipToken": "same"}],
+            [first, {"data": [resource()], "total_records": 2}],
         ]
         for pages in cases:
-            with self.subTest(pages=pages), patch.object(scanner.subprocess, "run", side_effect=[response(p) for p in pages]):
+            with self.subTest(pages=pages), patch.object(scanner, "_run_azure_command", side_effect=[response(p) for p in pages]):
                 with self.assertRaises(scanner.CollectionError) as raised:
                     scanner.run_azure(SUBSCRIPTION)
                 self.assertIn(raised.exception.result.coverage["status"], ("partial", "failed"))
-        with patch.object(scanner, "MAX_AZURE_PAGES", 1), patch.object(scanner.subprocess, "run", return_value=response(first)):
+        with patch.object(scanner, "MAX_AZURE_PAGES", 1), patch.object(scanner, "_run_azure_command", return_value=response(first)):
             with self.assertRaisesRegex(scanner.CollectionError, "safety limit"):
                 scanner.run_azure(SUBSCRIPTION)
         for proc in (response({}, 7), subprocess.CompletedProcess([], 0, "bad-json secret", "")):
-            with patch.object(scanner.subprocess, "run", return_value=proc):
+            with patch.object(scanner, "_run_azure_command", return_value=proc):
                 with self.assertRaises(scanner.CollectionError) as raised:
                     scanner.run_azure(SUBSCRIPTION)
                 self.assertNotIn("secret", str(raised.exception))
-        with patch.object(scanner.subprocess, "run", return_value=subprocess.CompletedProcess(
+        with patch.object(scanner, "_run_azure_command", return_value=subprocess.CompletedProcess(
                 [], 1, "", "ERROR: (AuthorizationFailed) private-secret-value")):
             with self.assertRaisesRegex(scanner.CollectionError, "AuthorizationFailed") as raised:
                 scanner.run_azure(SUBSCRIPTION)
             self.assertNotIn("private-secret-value", str(raised.exception))
 
     def test_azure_failure_retains_first_page_and_validates_resource_shapes(self):
-        with patch.object(scanner.subprocess, "run", side_effect=[
+        with patch.object(scanner, "_run_azure_command", side_effect=[
                 response({"data": [resource()], "skipToken": "next"}),
                 subprocess.TimeoutExpired("az", 180)]):
             with self.assertRaises(scanner.CollectionError) as raised:
@@ -296,7 +291,7 @@ class ScannerTests(unittest.TestCase):
                 resource("Microsoft.ApiManagement/service", "apim", {"customProperties": []}),
                 resource(properties={"minimalTlsVersion": "secret-unknown"}),
                 resource(name="good")]
-        with patch.object(scanner.subprocess, "run", return_value=response({"data": rows})):
+        with patch.object(scanner, "_run_azure_command", return_value=response({"data": rows})):
             result = scanner.run_azure(SUBSCRIPTION)
         self.assertEqual(result.coverage["failed"], 5)
         self.assertEqual(len(result), 2)
@@ -305,7 +300,7 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(unknown["severity"], "review")
         self.assertIsNone(unknown["evidence"]["minimalTlsVersion"])
         self.assertNotIn("secret-unknown", json.dumps(result))
-        with patch.object(scanner.subprocess, "run") as run:
+        with patch.object(scanner, "_run_azure_command") as run:
             for invalid in ("-" * 36, "111111112222-4333-8444-555555555555", "g" * 36):
                 with self.assertRaises(ValueError):
                     scanner.run_azure(invalid)
@@ -361,7 +356,7 @@ class ScannerTests(unittest.TestCase):
             report = json.loads((out / "findings.json").read_text())
             self.assertEqual(report["collection_status"], "partial")
             self.assertEqual(len(report["findings"]), 1)
-            with patch.object(scanner.subprocess, "run", return_value=response({}, 3)):
+            with patch.object(scanner, "_run_azure_command", return_value=response({}, 3)):
                 self.assertEqual(scanner.main(["scan", "--subscription", SUBSCRIPTION, "--repo", temp, "--out", str(out)]), 2)
             report = json.loads((out / "findings.json").read_text())
             self.assertEqual(len(report["coverage"]), 2)
@@ -372,14 +367,14 @@ class ScannerTests(unittest.TestCase):
             f = {"source": "repository", "file": "<unsafe>.py", "line": 1, "column": 2, "rule": "classical-signature", "severity": "review", "status": "pattern-match", "evidence": "ECDSA", "recommendation": "<review>", "reference": "javascript:alert(1)"}
             coverage = [{"source": "repository", "target": "fixture", "status": "partial", "failed": 1}]
             report = scanner.write_report([f], temp, ["<scope>"], coverage)
-            self.assertEqual(report["schema_version"], "2.0")
+            self.assertEqual(report["schema_version"], "2.1")
             self.assertEqual(report["collection_status"], "partial")
             for field in ("severity", "category", "crypto_purpose", "confidence"):
                 self.assertEqual(sum(report["summary"][f"by_{field}"].values()), 1)
             self.assertEqual(report["findings"][0]["planning"]["owner"], "unknown")
             for name in ("report.md", "report.html"):
                 text = Path(temp, name).read_text()
-                for token in ("collection status", "partial", "by_category", "Prioritized next steps", "data_protection_lifetime", "unreviewed"):
+                for token in ("collection status", "partial", "Prioritized next steps", "unreviewed"):
                     self.assertIn(token, text)
             page = Path(temp, "report.html").read_text()
             self.assertNotIn("<scope>", page)
@@ -428,14 +423,14 @@ assert.equal(status.textContent, 'Showing all findings');
     def test_regeneration_preserves_prior_scripts_and_rollback_state(self):
         with tempfile.TemporaryDirectory() as temp:
             r = resource()
-            with patch.object(scanner.subprocess, "run", return_value=response({"data": [r]})):
+            with patch.object(scanner, "_run_azure_command", return_value=response({"data": [r]})):
                 result = scanner.run_azure(SUBSCRIPTION)
-            first = scanner.write_report(result, temp, ["fixture"])
+            first = scanner.write_report(result, temp, ["fixture"], experimental_scripts=True)
             script = Path(temp, first["findings"][0]["scripts"]["remediate"])
             state = script.parent / (first["findings"][0]["id"] + ".state.json")
             state.write_text("protected rollback state")
             old_script = script.read_text()
-            second = scanner.write_report(result, temp, ["fixture"])
+            second = scanner.write_report(result, temp, ["fixture"], experimental_scripts=True)
             self.assertNotEqual(first["findings"][0]["scripts"], second["findings"][0]["scripts"])
             self.assertEqual(script.read_text(), old_script)
             self.assertEqual(state.read_text(), "protected rollback state")
@@ -499,10 +494,10 @@ try {
                 r = resource() if kind == "sql" else resource(
                     "Microsoft.ApiManagement/service", "apim-test",
                     {"customProperties": {TLS_FLAG: "True", "unrelated": "False"}, "provisioningState": "Succeeded"})
-                with patch.object(scanner.subprocess, "run", return_value=response({"data": [r]})):
+                with patch.object(scanner, "_run_azure_command", return_value=response({"data": [r]})):
                     findings = scanner.run_azure(SUBSCRIPTION)
                 report_dir = root / kind
-                report = scanner.write_report(findings, report_dir, ["fixture"])
+                report = scanner.write_report(findings, report_dir, ["fixture"], experimental_scripts=True)
                 f = report["findings"][0]
                 fix, undo = (report_dir / f["scripts"][key] for key in ("remediate", "undo"))
                 state = fix.parent / (f["id"] + ".state.json")

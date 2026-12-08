@@ -14,6 +14,8 @@ azure-report/
 findings.json
 report.md
 report.html
+report-manifest.json
+.pqc-inventory.lock
 scripts/
 *.state.json
 *.tmp

@@ -2,30 +2,58 @@
 """Read-only PQC inventory for Azure subscriptions and local repositories."""
 
 import argparse
+import base64
 import hashlib
 import html
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
-VERSION = "0.2.0"
-SCHEMA_VERSION = "2.0"
+VERSION = "0.3.0"
+SCHEMA_VERSION = "2.1"
 UUID_PATTERN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 MAX_FILE_BYTES = 2_000_000
 MAX_AZURE_PAGES = 100
+DEFAULT_TIMEOUT = 300
+DEFAULT_MAX_ENTRIES = 100_000
+DEFAULT_MAX_FINDINGS = 10_000
+MAX_TOTAL_BYTES = 250_000_000
+MAX_CLI_BYTES = 16_000_000
+MAX_STDERR_BYTES = 64_000
+MAX_VERIFY_BYTES = 1_000_000_000
+TRANSIENT_AZURE_CODES = {
+    "TooManyRequests", "Throttled", "Throttling", "ServiceUnavailable",
+    "InternalServerError", "GatewayTimeout", "RequestTimeout",
+}
+SAFE_AZURE_CODES = TRANSIENT_AZURE_CODES | {
+    "AuthorizationFailed", "AuthenticationFailed", "InvalidAuthenticationToken",
+    "ExpiredAuthenticationToken", "SubscriptionNotFound", "BadRequest",
+    "InvalidQuery", "Forbidden", "ResourceNotFound",
+}
 OUTPUT_MARKER = ".pqc-inventory-output"
+REPORT_LOCK = ".pqc-inventory.lock"
+REPORT_MANIFEST = "report-manifest.json"
 SEVERITIES = ("critical", "high", "medium", "review", "info", "unknown")
 APIM_FLAGS = {
     f"Microsoft.WindowsAzure.ApiManagement.Gateway.Security.{side}Protocols.{protocol}"
     for side in ("", "Backend.") for protocol in ("Tls10", "Tls11", "Ssl30")
+}
+AZURE_TYPES = {
+    "microsoft.cdn/profiles", "microsoft.cdn/profiles/customdomains",
+    "microsoft.network/applicationgateways", "microsoft.keyvault/vaults",
+    "microsoft.apimanagement/service", "microsoft.sql/servers",
 }
 AZURE_QUERY = """
 Resources
@@ -67,6 +95,7 @@ class ScanResult(list):
             "source": source, "target": str(target), "status": "complete",
             "discovered": 0, "scanned": 0, "excluded": 0, "failed": 0,
             "collection_errors": 0, "reasons": {}, "diagnostics": [], "pruned_directories": 0,
+            "bytes_read": 0, "bytes_budgeted": 0,
         }
 
     def record(self, outcome, reason, path=None, collection_error=False):
@@ -91,11 +120,138 @@ class CollectionError(RuntimeError):
         self.result = result.finish()
 
 
+def _positive_integer(value):
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise ValueError("limit must be a positive integer")
+    number = int(value)
+    if number <= 0:
+        raise ValueError("limit must be a positive integer")
+    return number
+
+
+def _finding_limit(value):
+    number = _positive_integer(value)
+    if number > DEFAULT_MAX_FINDINGS:
+        raise ValueError(f"finding limit must not exceed {DEFAULT_MAX_FINDINGS}")
+    return number
+
+
+def _strict_json(value):
+    def pairs(items):
+        result = {}
+        for key, item in items:
+            if key in result:
+                raise ValueError("duplicate JSON field")
+            result[key] = item
+        return result
+
+    def constant(_):
+        raise ValueError("non-finite JSON number")
+
+    return json.loads(value, object_pairs_hook=pairs, parse_constant=constant)
+
+
+def _azure_cli_command():
+    executable = shutil.which("az")
+    if not executable:
+        raise RuntimeError("Azure CLI is not installed or is not on PATH")
+    path = Path(executable)
+    if os.name == "nt" and path.suffix.lower() in (".cmd", ".bat"):
+        # Do not pass an opaque continuation token through a batch-file shell.
+        python = path.parent.parent / "python.exe"
+        if not python.is_file():
+            raise RuntimeError("Unsupported Windows Azure CLI launcher; use the standard MSI installation")
+        return [str(python), "-IBm", "azure.cli"]
+    return [str(path)]
+
+
+def _run_bounded_command(command, timeout):
+    """Drain both pipes with fixed memory bounds; never include raw output in errors."""
+    buffers = [bytearray(), bytearray()]
+    exceeded = threading.Event()
+    read_failed = threading.Event()
+    environment = {
+        **os.environ,
+        "AZURE_EXTENSION_USE_DYNAMIC_INSTALL": "no",
+        "AZURE_CORE_COLLECT_TELEMETRY": "no",
+        "AZURE_CORE_NO_COLOR": "true",
+        "AZ_INSTALLER": "MSI",
+        "PYTHONIOENCODING": "utf-8",
+    }
+    with subprocess.Popen(
+        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env=environment, shell=False,
+    ) as process:
+        def drain(stream, buffer, limit):
+            try:
+                while True:
+                    chunk = stream.read(8192)
+                    if not chunk:
+                        break
+                    remaining = limit - len(buffer)
+                    buffer.extend(chunk[:remaining])
+                    if len(chunk) > remaining:
+                        exceeded.set()
+                        process.kill()
+                        break
+            except OSError:
+                read_failed.set()
+                process.kill()
+            finally:
+                stream.close()
+
+        workers = [
+            threading.Thread(target=drain, args=(process.stdout, buffers[0], MAX_CLI_BYTES), daemon=True),
+            threading.Thread(target=drain, args=(process.stderr, buffers[1], MAX_STDERR_BYTES), daemon=True),
+        ]
+        for worker in workers:
+            worker.start()
+        try:
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            raise RuntimeError("Azure CLI collection request timed out; no success is assumed") from None
+        except KeyboardInterrupt:
+            process.kill()
+            process.wait()
+            raise
+        finally:
+            for worker in workers:
+                worker.join(timeout=5)
+        if any(worker.is_alive() for worker in workers):
+            raise RuntimeError("Azure CLI output streams did not close; collection is incomplete")
+        if read_failed.is_set():
+            raise RuntimeError("Azure CLI output could not be collected")
+        if exceeded.is_set():
+            raise RuntimeError("Azure CLI output exceeded its safety limit")
+        try:
+            stdout = buffers[0].decode("utf-8-sig")
+            stderr = buffers[1].decode("utf-8", errors="replace")
+        except UnicodeError:
+            raise RuntimeError("Azure CLI returned invalid UTF-8; raw response omitted") from None
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
+def _run_azure_command(arguments, timeout):
+    return _run_bounded_command([*_azure_cli_command(), *arguments], timeout)
+
+
+def _azure_error_code(stderr):
+    match = re.search(r"\bERROR:\s*\(([A-Za-z][A-Za-z0-9.]{0,79})\)", stderr or "")
+    return match.group(1) if match and match.group(1) in SAFE_AZURE_CODES else "unclassified"
+
+
+def _valid_metadata(value, maximum):
+    return isinstance(value, str) and 0 < len(value) <= maximum and not any(
+        ord(character) < 32 or ord(character) == 127 for character in value)
+
+
 def _validate_resource(resource, subscription):
     if not isinstance(resource, dict):
         raise ValueError("resource is not an object")
     for field in ("id", "name", "type", "subscriptionId"):
-        if not isinstance(resource.get(field), str) or not resource[field]:
+        if not _valid_metadata(resource.get(field), 4096 if field == "id" else 512):
             raise ValueError(f"resource missing string field {field}")
     parts = resource["id"].strip("/").split("/")
     if (not resource["id"].startswith("/") or resource["id"].endswith("/")
@@ -103,10 +259,14 @@ def _validate_resource(resource, subscription):
             or parts[1].lower() != subscription.lower()
             or resource["subscriptionId"].lower() != subscription.lower()
             or parts[2].lower() != "resourcegroups" or not parts[3]
-            or parts[4].lower() != "providers"
+            or parts[4].lower() != "providers" or not all(parts)
+            or resource["type"].lower() not in AZURE_TYPES
             or "/".join([parts[5], *parts[6::2]]).lower() != resource["type"].lower()
-            or len(parts) % 2 or parts[-1].lower() != resource["name"].lower()):
+            or len(parts) % 2 or resource["name"].lower() not in (
+                parts[-1].lower(), "/".join(parts[7::2]).lower())):
         raise ValueError("resource identity does not match subscription/type/name")
+    if resource.get("location") is not None and not _valid_metadata(resource["location"], 128):
+        raise ValueError("resource location is not bounded display metadata")
     props = resource.get("properties")
     if not isinstance(props, dict):
         raise ValueError("resource properties missing or not an object")
@@ -118,40 +278,116 @@ def _validate_resource(resource, subscription):
     return resource
 
 
-def run_azure(subscription):
+def _minimize_resource(resource):
+    """Allowlist interpreted values; unexpected properties never become report evidence."""
+    typ, props = resource["type"].lower(), resource["properties"]
+    safe = {}
+    invalid = False
+
+    def enum(value, allowed):
+        nonlocal invalid
+        if value is None:
+            return None
+        if not isinstance(value, str) or value not in allowed:
+            invalid = True
+            return None
+        return value
+
+    if typ == "microsoft.cdn/profiles/customdomains":
+        tls = props.get("tlsSettings")
+        if tls is not None and not isinstance(tls, dict):
+            invalid = True
+            tls = None
+        safe["tlsSettings"] = None if tls is None else {
+            "certificateType": enum(tls.get("certificateType"), {
+                "CustomerCertificate", "ManagedCertificate", "AzureFirstPartyManagedCertificate",
+            }),
+            "minimumTlsVersion": enum(tls.get("minimumTlsVersion"), {"TLS10", "TLS12", "TLS13"}),
+        }
+        if safe["tlsSettings"] is not None and not any(value is not None for value in safe["tlsSettings"].values()):
+            safe["tlsSettings"] = None
+    elif typ == "microsoft.keyvault/vaults":
+        sku = props.get("sku")
+        if isinstance(sku, dict):
+            safe["sku"] = {"name": enum(sku.get("name"), {"standard", "premium"})}
+        else:
+            safe["sku"] = enum(sku, {"standard", "premium"})
+        rbac = props.get("enableRbacAuthorization")
+        if rbac is not None and type(rbac) is not bool:
+            invalid = True
+            rbac = None
+        safe["enableRbacAuthorization"] = rbac
+    elif typ == "microsoft.sql/servers":
+        safe["minimalTlsVersion"] = enum(props.get("minimalTlsVersion"), {"1.0", "1.1", "1.2", "1.3"})
+    elif typ == "microsoft.apimanagement/service":
+        safe["customProperties"] = {
+            key: enum(value, {"True", "False", "true", "false"})
+            for key, value in (props.get("customProperties") or {}).items() if key in APIM_FLAGS
+        }
+    safe_resource = {key: resource.get(key) for key in ("id", "name", "type", "location", "subscriptionId")}
+    safe_resource["properties"] = safe
+    safe_resource["properties_available"] = bool(props)
+    return safe_resource, invalid
+
+
+def run_azure(subscription, *, timeout=DEFAULT_TIMEOUT, max_findings=DEFAULT_MAX_FINDINGS):
     if not re.fullmatch(UUID_PATTERN, subscription):
         raise ValueError("subscription must be an Azure subscription UUID")
+    timeout, max_findings = _positive_integer(timeout), _finding_limit(max_findings)
     findings = ScanResult("azure", subscription)
     findings.coverage["pages"] = 0
+    findings.coverage["retries"] = 0
+    findings.coverage["limits"] = {"timeout_seconds": _positive_integer(timeout), "max_findings": _finding_limit(max_findings), "max_pages": MAX_AZURE_PAGES}
+    deadline = time.monotonic() + timeout
     token, tokens, seen = None, set(), set()
     rows = []
+    expected_total = None
     try:
         for _ in range(MAX_AZURE_PAGES):
-            cmd = ["az", "graph", "query", "--subscriptions", subscription, "--graph-query", AZURE_QUERY, "--first", "1000", "--output", "json"]
+            cmd = ["graph", "query", "--subscriptions", subscription, "--graph-query", AZURE_QUERY, "--first", "1000", "--output", "json", "--only-show-errors"]
             if token:
                 cmd.extend(["--skip-token", token])
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
+            for attempt in range(3):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("Azure collection exceeded its time budget")
+                proc = _run_azure_command(cmd, timeout=min(60, remaining))
+                code = _azure_error_code(proc.stderr)
+                if not proc.returncode or code not in TRANSIENT_AZURE_CODES or attempt == 2:
+                    break
+                delay = 2 ** attempt
+                if deadline - time.monotonic() <= delay:
+                    raise RuntimeError("Azure collection exhausted its time budget before retry")
+                findings.coverage["retries"] += 1
+                time.sleep(delay)
             if proc.returncode:
-                error_code = re.search(r"\bERROR:\s*\(([A-Za-z][A-Za-z0-9.]{0,79})\)", proc.stderr or "")
-                detail = f"; service code {error_code.group(1)}" if error_code else ""
-                raise RuntimeError(f"Azure CLI query failed (exit {proc.returncode}{detail}); raw response omitted. Inspect Azure CLI authentication, permissions and Resource Graph availability")
+                raise RuntimeError(f"Azure CLI query failed (exit {proc.returncode}; service code {code}); raw response omitted. Inspect Azure CLI authentication, permissions and Resource Graph availability")
             try:
-                data = json.loads(proc.stdout)
-            except json.JSONDecodeError as exc:
+                data = _strict_json(proc.stdout)
+            except (ValueError, RecursionError) as exc:
                 raise RuntimeError("Azure CLI returned invalid JSON") from exc
             if not isinstance(data, dict) or not isinstance(data.get("data"), list):
                 raise RuntimeError("Resource Graph response must contain a data array")
             page = data["data"]
-            count = data.get("count", len(page))
+            if "count" not in data or not any(key in data for key in ("total_records", "totalRecords")):
+                raise RuntimeError("Resource Graph response is missing explicit row counts")
+            count = data["count"]
             totals = [data[key] for key in ("total_records", "totalRecords") if key in data]
-            if totals and any(value != totals[0] for value in totals):
+            if any(type(value) is not int for value in totals) or any(value != totals[0] for value in totals):
                 raise RuntimeError("Resource Graph returned conflicting total counts")
-            total = totals[0] if totals else None
+            total = totals[0]
             if (type(count) is not int or count != len(page) or len(page) > 1000
-                    or (total is not None and (type(total) is not int or total < 0))):
+                    or total < findings.coverage["discovered"] + len(page)):
                 raise RuntimeError("Resource Graph returned inconsistent row counts")
+            if expected_total is not None and total != expected_total:
+                raise RuntimeError("Resource Graph total changed between pages; collection is not a stable snapshot")
+            expected_total = total
             findings.coverage["pages"] += 1
             for resource in page:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Azure collection exceeded its time budget")
+                if len(rows) >= max_findings:
+                    raise RuntimeError("Azure collection reached the finding safety limit")
                 findings.coverage["discovered"] += 1
                 try:
                     _validate_resource(resource, subscription)
@@ -163,19 +399,21 @@ def run_azure(subscription):
                     findings.record("failed", "repeated-resource")
                     raise RuntimeError("Resource Graph repeated a resource across pages; collection is not a stable snapshot")
                 seen.add(identity)
+                resource, invalid = _minimize_resource(resource)
                 rows.append(resource)
-                findings.coverage["scanned"] += 1
+                if invalid:
+                    findings.record("failed", "unrecognized-service-setting", resource["id"])
+                else:
+                    findings.coverage["scanned"] += 1
             token_fields = [data[key] for key in ("skip_token", "skipToken", "$skipToken") if key in data]
             if token_fields and any(value != token_fields[0] for value in token_fields):
                 raise RuntimeError("Resource Graph returned conflicting continuation tokens")
             token = token_fields[0] if token_fields else None
-            if token is not None and (not isinstance(token, str) or not token or len(token) > 16384):
+            if token is not None and (not _valid_metadata(token, 16384) or not token.strip()):
                 raise RuntimeError("Resource Graph returned an invalid continuation token")
             if not token:
-                if total is not None and total != findings.coverage["discovered"]:
+                if total != findings.coverage["discovered"]:
                     raise RuntimeError("Resource Graph ended before the reported total was collected")
-                if total is None and len(page) == 1000:
-                    raise RuntimeError("Resource Graph full page has neither a continuation token nor total count")
                 break
             if token in tokens or not page:
                 raise RuntimeError("Resource Graph repeated a continuation token or returned an empty continuation page")
@@ -192,28 +430,22 @@ def run_azure(subscription):
         props = r.get("properties") or {}
         base = {"source": "azure", "resource_id": r.get("id"), "resource_type": typ, "resource_name": r.get("name"), "location": r.get("location"), "subscription_id": r.get("subscriptionId")}
         if typ == "microsoft.cdn/profiles/customdomains":
-            findings.append({**base, "rule": "frontdoor-domain-review", "severity": "review", "status": "observed", "evidence": {"tlsSettings": props.get("tlsSettings")}, "recommendation": "Review the domain key-exchange policy in Front Door. Its Standard policy includes hybrid groups, but this inventory may not expose the effective policy or negotiation. Validate client-to-edge and the separate Front Door-to-origin TLS connection.", "reference": "https://learn.microsoft.com/en-us/azure/frontdoor/tls-key-exchange-policy"})
+            findings.append({**base, "rule": "frontdoor-domain-review", "severity": "review", "status": "observed" if props.get("tlsSettings") else "tls-settings-unknown", "evidence": {"tlsSettings": props.get("tlsSettings")}, "recommendation": "Review the domain key-exchange policy in Front Door. This inventory does not establish support for hybrid groups, the effective policy or negotiation. Validate client-to-edge and the separate Front Door-to-origin TLS connection.", "reference": "https://learn.microsoft.com/en-us/azure/frontdoor/tls-key-exchange-policy"})
         elif typ == "microsoft.keyvault/vaults":
             findings.append({**base, "rule": "keyvault-key-inventory-gap", "severity": "info", "status": "inventory-only", "evidence": {"sku": props.get("sku"), "enableRbacAuthorization": props.get("enableRbacAuthorization")}, "recommendation": "Vault inventory does not enumerate key algorithms or key usage. Review key metadata and dependent services with authorized, service-specific checks; do not infer PQC readiness from vault SKU.", "reference": "https://learn.microsoft.com/en-us/azure/key-vault/keys/about-keys"})
         elif typ == "microsoft.sql/servers":
             minimum = props.get("minimalTlsVersion")
             old = isinstance(minimum, str) and minimum in ("1.0", "1.1")
             known = isinstance(minimum, str) and minimum in ("1.0", "1.1", "1.2", "1.3")
-            if minimum is not None and not known:
-                findings.coverage["scanned"] -= 1
-                findings.record("failed", "unrecognized-sql-tls-floor", r["id"])
             findings.append({**base, "rule": "sql-server-tls-floor", "severity": "high" if old else "review", "status": "legacy-tls-floor" if old else ("tls-floor-observed-pqc-unknown" if known else "tls-settings-unknown"), "evidence": {"minimalTlsVersion": minimum if known else None}, "recommendation": "The minimum TLS setting is a protocol floor, not proof of post-quantum key exchange. Investigate legacy TLS floors; separately verify the Azure SQL service PQC roadmap, client support, and negotiated cryptography before claiming readiness.", "reference": "https://learn.microsoft.com/en-us/security/saf/foundations/post-quantum-cryptography-readiness"})
         elif typ == "microsoft.apimanagement/service":
             custom = props.get("customProperties") or {}
             legacy = {key: value for key, value in custom.items() if key in APIM_FLAGS}
-            invalid = any(value.lower() not in ("true", "false") for value in legacy.values())
-            if invalid:
-                findings.coverage["scanned"] -= 1
-                findings.record("failed", "unrecognized-apim-protocol-value", r["id"])
+            invalid = any(value is None for value in legacy.values())
             enabled = {key: value for key, value in legacy.items() if str(value).lower() == "true"}
-            findings.append({**base, "rule": "apim-legacy-tls-flags", "severity": "review" if not enabled else "high", "status": "legacy-flags-enabled" if enabled else ("legacy-flags-disabled" if legacy and not invalid else "tls-settings-unknown"), "evidence": {k: v if v.lower() in ("true", "false") else None for k, v in legacy.items()}, "recommendation": "Review gateway-to-client and gateway-to-backend TLS separately. The listed flags cover legacy protocol enablement only; they do not prove TLS 1.3 or PQ key exchange. Validate current service settings and real endpoint handshakes.", "reference": "https://learn.microsoft.com/en-us/security/saf/foundations/post-quantum-cryptography-readiness"})
+            findings.append({**base, "rule": "apim-legacy-tls-flags", "severity": "review" if not enabled else "high", "status": "legacy-flags-enabled" if enabled else ("legacy-flags-disabled" if legacy and not invalid else "tls-settings-unknown"), "evidence": legacy, "recommendation": "Review gateway-to-client and gateway-to-backend TLS separately. The listed flags cover legacy protocol enablement only; they do not prove TLS 1.3 or PQ key exchange. Validate current service settings and real endpoint handshakes.", "reference": "https://learn.microsoft.com/en-us/security/saf/foundations/post-quantum-cryptography-readiness"})
         else:
-            findings.append({**base, "rule": "service-crypto-review", "severity": "unknown", "status": "not-exposed-by-inventory", "evidence": {"properties_available": bool(props)}, "recommendation": "This resource type is inventoried, but this scan does not establish its effective cryptographic configuration. Inspect service-specific TLS, certificates, and origin/backend settings."})
+            findings.append({**base, "rule": "service-crypto-review", "severity": "unknown", "status": "not-exposed-by-inventory", "evidence": {"properties_available": r["properties_available"]}, "recommendation": "This resource type is inventoried, but this scan does not establish its effective cryptographic configuration. Inspect service-specific TLS, certificates, and origin/backend settings."})
     findings.finish()
     if collection_error:
         raise CollectionError(collection_error, findings)
@@ -225,29 +457,90 @@ def _is_report_directory(path):
         (path / name).is_file() for name in ("findings.json", "report.md", "report.html"))
 
 
-def scan_repo(root, exclude_paths=()):
+def _read_source_file(path, expected):
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    descriptor = os.open(path, flags)
+    with os.fdopen(descriptor, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(before.st_mode)
+                or getattr(before, "st_file_attributes", 0) & 0x400
+                or (before.st_dev, before.st_ino) != (expected.st_dev, expected.st_ino)
+                or (before.st_size, before.st_mtime_ns) != (expected.st_size, expected.st_mtime_ns)):
+            raise RuntimeError("file-changed-during-read")
+        content = stream.read(min(before.st_size, MAX_FILE_BYTES + 1))
+        after = os.fstat(stream.fileno())
+        if (len(content) != before.st_size
+                or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)):
+            raise RuntimeError("file-changed-during-read")
+        return content
+
+
+def scan_repo(root, exclude_paths=(), *, timeout=DEFAULT_TIMEOUT,
+              max_entries=DEFAULT_MAX_ENTRIES, max_findings=DEFAULT_MAX_FINDINGS):
+    timeout, max_entries, max_findings = _positive_integer(timeout), _positive_integer(max_entries), _finding_limit(max_findings)
     root = Path(root).resolve(strict=True)
     if not root.is_dir():
         raise ValueError(f"Repository path is not a directory: {root}")
     findings = ScanResult("repository", root)
+    findings.coverage["entries_enumerated"] = 0
+    findings.coverage["limits"] = {
+        "timeout_seconds": _positive_integer(timeout), "max_entries": _positive_integer(max_entries),
+        "max_findings": _finding_limit(max_findings), "max_file_bytes": MAX_FILE_BYTES,
+        "max_total_bytes": MAX_TOTAL_BYTES,
+    }
+    deadline = time.monotonic() + timeout
     excluded = {Path(p).resolve() for p in exclude_paths}
     root_is_report = _is_report_directory(root)
-    stack = [root]
+    root_info = root.stat()
+    stack = [(root, root_info.st_dev, root_info.st_ino)]
+
+    def finish():
+        findings.sort(key=lambda f: (f["file"], f["line"], f["column"], f["rule"]))
+        return findings.finish()
+
+    def halt(reason, path=None, file_in_progress=False):
+        if file_in_progress:
+            findings.record("failed", "file-not-fully-scanned", path)
+        findings.record("failed", reason, path, collection_error=True)
+        return finish()
+
     while stack:
-        directory = stack.pop()
+        directory, device, inode = stack.pop()
+        if time.monotonic() >= deadline:
+            return halt("collection-timeout")
         try:
+            current = directory.lstat()
+            if (not stat.S_ISDIR(current.st_mode)
+                    or getattr(current, "st_file_attributes", 0) & 0x400
+                    or (current.st_dev, current.st_ino) != (device, inode)
+                    or not directory.resolve().is_relative_to(root)):
+                findings.record("failed", "directory-changed-during-traversal", directory.relative_to(root), collection_error=True)
+                continue
             with os.scandir(directory) as entries:
-                entries = sorted(entries, key=lambda e: e.name)
+                bounded_entries = []
+                for entry in entries:
+                    if time.monotonic() >= deadline:
+                        return halt("collection-timeout")
+                    if findings.coverage["entries_enumerated"] >= max_entries:
+                        return halt("entry-limit-reached")
+                    bounded_entries.append(entry)
+                    findings.coverage["entries_enumerated"] += 1
+                entries = sorted(bounded_entries, key=lambda e: e.name)
         except OSError:
             findings.record("failed", "directory-read-error", directory.relative_to(root), collection_error=True)
             continue
         for entry in entries:
+            if time.monotonic() >= deadline:
+                return halt("collection-timeout")
             path = Path(entry.path)
             relative = path.relative_to(root)
             discovered = False
             try:
                 info = entry.stat(follow_symlinks=False)
-                if entry.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:
+                # Windows DirEntry.stat reports zero device/inode IDs; lstat supplies file identity.
+                if os.name == "nt" and not entry.is_symlink() and not getattr(info, "st_file_attributes", 0) & 0x400:
+                    info = path.lstat()
+                if entry.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400 or stat.S_ISLNK(info.st_mode):
                     findings.coverage["discovered"] += 1
                     discovered = True
                     findings.record("excluded", "symlink-or-reparse-point")
@@ -260,13 +553,13 @@ def scan_repo(root, exclude_paths=()):
                         reasons = findings.coverage["reasons"]
                         reasons["directory-pruned"] = reasons.get("directory-pruned", 0) + 1
                     else:
-                        stack.append(path)
+                        stack.append((path, info.st_dev, info.st_ino))
                     continue
                 findings.coverage["discovered"] += 1
                 discovered = True
-                if (path in excluded or entry.name == OUTPUT_MARKER
+                if (path in excluded or entry.name in (OUTPUT_MARKER, REPORT_LOCK)
                         or (root_is_report and directory == root
-                            and entry.name in ("findings.json", "report.md", "report.html"))):
+                            and entry.name in ("findings.json", "report.md", "report.html", REPORT_MANIFEST))):
                     findings.record("excluded", "report-artifact")
                     continue
                 if not entry.is_file(follow_symlinks=False):
@@ -278,8 +571,14 @@ def scan_repo(root, exclude_paths=()):
                 if info.st_size > MAX_FILE_BYTES:
                     findings.record("failed", "oversized-file", relative)
                     continue
-                with path.open("rb") as stream:
-                    content = stream.read(MAX_FILE_BYTES + 1)
+                if findings.coverage["bytes_budgeted"] + info.st_size > MAX_TOTAL_BYTES:
+                    return halt("byte-limit-reached", relative, file_in_progress=True)
+                if not path.resolve().is_relative_to(root):
+                    findings.record("failed", "path-escaped-root", relative)
+                    continue
+                findings.coverage["bytes_budgeted"] += info.st_size
+                content = _read_source_file(path, info)
+                findings.coverage["bytes_read"] += len(content)
                 if len(content) > MAX_FILE_BYTES:
                     findings.record("failed", "oversized-file", relative)
                     continue
@@ -287,20 +586,26 @@ def scan_repo(root, exclude_paths=()):
             except UnicodeDecodeError:
                 findings.record("failed", "invalid-utf8", relative)
                 continue
+            except RuntimeError:
+                findings.record("failed", "file-changed-during-read", relative)
+                continue
             except OSError:
                 if not discovered:
                     findings.coverage["discovered"] += 1
                 findings.record("failed", "file-read-error", relative)
                 continue
-            findings.coverage["scanned"] += 1
             for number, line in enumerate(lines, 1):
+                if time.monotonic() >= deadline:
+                    return halt("collection-timeout", relative, file_in_progress=True)
                 if line.lstrip().startswith(("//", "#", "/*", "*", "<!--")):
                     continue
                 for rule, pattern, severity, recommendation in RULES:
                     for match in pattern.finditer(line):
+                        if len(findings) >= max_findings:
+                            return halt("finding-limit-reached", relative, file_in_progress=True)
                         findings.append({"source": "repository", "repository_root": str(root), "file": str(relative), "line": number, "column": match.start() + 1, "end_column": match.end() + 1, "rule": rule, "severity": severity, "status": "pattern-match", "evidence": match.group(0), "recommendation": recommendation})
-    findings.sort(key=lambda f: (f["file"], f["line"], f["column"], f["rule"]))
-    return findings.finish()
+            findings.coverage["scanned"] += 1
+    return finish()
 
 
 def finding_risk(f):
@@ -369,6 +674,7 @@ def remediation_scripts(f, script_dir, stem):
     shared = f"""[CmdletBinding()]
 param([switch]$Apply, [switch]$ExclusiveAccessConfirmed)
 $ErrorActionPreference = 'Stop'
+Write-Warning 'EXPERIMENTAL remediation artifact: outside the production read-only inventory profile. Review and test before use.'
 $SubscriptionId = {_ps_quote(subscription)}
 $ResourceName = {_ps_quote(name)}
 $ResourceGroup = {_ps_quote(group)}
@@ -653,7 +959,109 @@ def finding_metadata(finding):
     }
 
 
-def write_report(findings, outdir, scope, coverage=None):
+def _file_digest(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _markdown_text(value):
+    value = html.escape(str(value)).replace("\r", " ").replace("\n", " ")
+    return re.sub(r"([\\`*_\[\]{}()#!|])", r"\\\1", value)
+
+
+def _reference_url(value):
+    if not isinstance(value, str) or re.search(r"[\s<>\"']", value):
+        return None
+    parsed = urlsplit(value)
+    if parsed.scheme != "https" or parsed.netloc != "learn.microsoft.com":
+        return None
+    return value
+
+
+def write_report(findings, outdir, scope, coverage=None, *, experimental_scripts=False):
+    """Serialize writers and publish an integrity manifest only after every artifact succeeds."""
+    outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    lock = outdir / REPORT_LOCK
+    try:
+        descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        raise RuntimeError("Report directory is locked; another writer or a stale lock requires operator review") from None
+    try:
+        with os.fdopen(descriptor, "w", encoding="ascii") as stream:
+            stream.write(str(os.getpid()))
+        (outdir / REPORT_MANIFEST).unlink(missing_ok=True)
+        report = _write_report(findings, outdir, scope, coverage, experimental_scripts=experimental_scripts)
+        artifacts = ["findings.json", "report.md", "report.html"]
+        for finding in report["findings"]:
+            if finding["scripts"]:
+                artifacts.extend(finding["scripts"][key] for key in ("remediate", "undo"))
+        manifest = {
+            "manifest_version": 1, "schema_version": SCHEMA_VERSION, "run_id": report["run_id"],
+            "collection_status": report["collection_status"],
+            "files": {name: {"sha256": _file_digest(outdir / name), "bytes": (outdir / name).stat().st_size} for name in artifacts},
+        }
+        write_text_atomic(outdir / REPORT_MANIFEST, json.dumps(manifest, indent=2) + "\n")
+        return report
+    finally:
+        lock.unlink()
+
+
+def verify_report(outdir):
+    """Check a completed bundle, without executing scripts or following artifact links."""
+    outdir = Path(outdir).resolve(strict=True)
+    manifest_path = outdir / REPORT_MANIFEST
+    if (outdir / REPORT_LOCK).exists():
+        raise ValueError("Report is locked or publication was interrupted")
+    manifest_info = manifest_path.lstat()
+    if (stat.S_ISLNK(manifest_info.st_mode) or getattr(manifest_info, "st_file_attributes", 0) & 0x400
+            or not stat.S_ISREG(manifest_info.st_mode) or manifest_info.st_size > 8_000_000):
+        raise ValueError("Invalid report manifest file")
+    try:
+        manifest_text = manifest_path.read_text(encoding="utf-8")
+        manifest = _strict_json(manifest_text)
+    except (ValueError, RecursionError):
+        raise ValueError("Invalid report manifest JSON") from None
+    if (not isinstance(manifest, dict) or type(manifest.get("manifest_version")) is not int
+            or manifest["manifest_version"] != 1
+            or not re.fullmatch(r"[0-9a-f]{32}", str(manifest.get("run_id", "")))
+            or manifest.get("schema_version") != SCHEMA_VERSION
+            or manifest.get("collection_status") not in ("complete", "partial", "failed", "unknown")
+            or not isinstance(manifest.get("files"), dict)
+            or not 3 <= len(manifest["files"]) <= 4 * DEFAULT_MAX_FINDINGS + 3
+            or not {"findings.json", "report.md", "report.html"} <= manifest["files"].keys()):
+        raise ValueError("Invalid report manifest structure")
+    total_bytes = 0
+    for name, metadata in manifest["files"].items():
+        if name not in ("findings.json", "report.md", "report.html") and not re.fullmatch(
+                rf"scripts/{manifest['run_id']}/finding-[0-9a-f]{{24}}/(?:remediate|undo)\.ps1", name):
+            raise ValueError("Invalid artifact path in report manifest")
+        if (not isinstance(metadata, dict) or set(metadata) != {"sha256", "bytes"}
+                or not re.fullmatch(r"[0-9a-f]{64}", str(metadata.get("sha256", "")))
+                or type(metadata.get("bytes")) is not int or metadata["bytes"] < 0):
+            raise ValueError("Invalid artifact metadata")
+        total_bytes += metadata["bytes"]
+        if total_bytes > MAX_VERIFY_BYTES:
+            raise ValueError("Report bundle exceeds verification byte limit")
+        artifact = outdir.joinpath(*name.split("/"))
+        current = outdir
+        for part in name.split("/"):
+            current = current / part
+            info = current.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                raise ValueError("Report artifacts must not be links or reparse points")
+        if (not artifact.is_file() or artifact.stat().st_size != metadata["bytes"]
+                or _file_digest(artifact) != metadata["sha256"]):
+            raise ValueError("Report artifact integrity check failed")
+    if (outdir / REPORT_LOCK).exists() or manifest_path.read_text(encoding="utf-8") != manifest_text:
+        raise ValueError("Report changed during verification")
+    return manifest
+
+
+def _write_report(findings, outdir, scope, coverage=None, *, experimental_scripts=False):
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     run_id = uuid4().hex
@@ -662,15 +1070,19 @@ def write_report(findings, outdir, scope, coverage=None):
     for finding in findings:
         item = {**finding, **finding_metadata(finding), "id": finding_id(finding), "risk": finding.get("risk") or finding_risk(finding)}
         stem = item["id"]
-        scripts = remediation_scripts(item, outdir / "scripts" / run_id / stem, stem)
+        scripts = remediation_scripts(item, outdir / "scripts" / run_id / stem, stem) if experimental_scripts else None
         if scripts:
             for key in ("remediate", "undo"):
                 scripts[key] = scripts[key].replace("scripts/", f"scripts/{run_id}/", 1)
         item["scripts"] = scripts
-        if not str(item.get("reference", "")).startswith("https://"):
+        if not _reference_url(item.get("reference")):
             item.pop("reference", None)
         if not scripts:
-            item["automation_note"] = "No safe automated remediation applies to this evidence; use the recommendation and validate manually."
+            item["automation_note"] = (
+                "Experimental script generation is disabled. Read-only inventory is the supported operational profile; validate recommendations manually."
+                if not experimental_scripts else
+                "No experimental automated remediation applies to this evidence; validate recommendations manually."
+            )
         enriched.append(item)
     findings = sorted(enriched, key=lambda f: (
         SEVERITIES.index(f["severity"]) if f["severity"] in SEVERITIES else len(SEVERITIES), f["id"]))
@@ -686,6 +1098,9 @@ def write_report(findings, outdir, scope, coverage=None):
         "tool": "PQC Inventory", "version": VERSION, "schema_version": SCHEMA_VERSION,
         "run_id": run_id, "generated_utc": datetime.now(timezone.utc).isoformat(),
         "scope": scope, "read_only": True, "collection_status": collection_status,
+        "operational_profile": "read-only-inventory",
+        "experimental_remediation_scripts": experimental_scripts,
+        "integrity_manifest": REPORT_MANIFEST,
         "coverage": coverage, "summary": summary,
         "limitations": [
             "Complete collection means the declared policy finished, not complete cryptographic coverage. Unknown is not compliant.",
@@ -695,6 +1110,7 @@ def write_report(findings, outdir, scope, coverage=None):
             "Resource Graph can lag and pagination is not an immutable snapshot. Local traversal does not follow observed links/reparse points but is not a snapshot of a concurrently or adversarially modified filesystem.",
             "APIM full-map writes have a residual concurrent-write race; no If-Match protection is documented for service update. SQL read/check/write is also not atomic.",
             "Only this run's linked scripts correspond to this report. Prior run directories and rollback states are retained, never silently replaced; do not use old scripts as current recommendations.",
+            "Remediation is experimental and excluded from production readiness. It is not generated unless explicitly requested, and is never executed by a scan.",
         ],
         "prioritized_next_steps": [
             "1. Resolve failed/partial collection and review exclusions before interpreting absence of findings.",
@@ -708,12 +1124,14 @@ def write_report(findings, outdir, scope, coverage=None):
     sections = [
         ("Scope and collection coverage", [
             f"Schema: {SCHEMA_VERSION}; run: {run_id}; collection status: {collection_status}.",
+            f"Operational profile: read-only inventory; experimental remediation scripts: {'enabled' if experimental_scripts else 'disabled'}. Verify {REPORT_MANIFEST} before consuming artifacts.",
             *scope,
             *[
                 f"{c['source']} {c['target']}: {c['status']}; discovered={c.get('discovered', 0)}, "
                 f"scanned={c.get('scanned', 0)}, excluded={c.get('excluded', 0)}, failed={c.get('failed', 0)}, collection errors={c.get('collection_errors', 0)}, "
                 f"pruned directories={c.get('pruned_directories', 0)}; reasons={json.dumps(c.get('reasons', {}))}; "
                 f"diagnostics (up to 100)={json.dumps(c.get('diagnostics', []))}"
+                f"; limits={json.dumps(c.get('limits', {}))}; bytes read={c.get('bytes_read', 0)}; bytes budgeted={c.get('bytes_budgeted', 0)}; retries={c.get('retries', 0)}"
                 for c in coverage
             ],
         ]),
@@ -727,10 +1145,10 @@ def write_report(findings, outdir, scope, coverage=None):
     write_text_atomic(outdir / "findings.json", json.dumps(report, indent=2) + "\n")
     md = ["# PQC Inventory Report", "", f"Generated: {report['generated_utc']}", "", f"Findings: {len(findings)}", "", "This read-only inventory is not a compliance certification. Unknown coverage is not compliant.", ""]
     for title, lines in sections:
-        md += [f"## {title}", "", *[f"- {html.escape(line)}" for line in lines], ""]
+        md += [f"## {title}", "", *[f"- {_markdown_text(line)}" for line in lines], ""]
     for f in findings:
         subject = f.get("resource_id") or f"{f.get('file')}:{f.get('line')}"
-        md += [f"## [{f['severity']}] {f['rule']} — {html.escape(str(subject))}", "", f"- ID: {f['id']}", f"- Source/status: {f['source']} / {f['status']}", f"- Category/purpose/confidence: {f['category']} / {f['crypto_purpose']} / {f['confidence']}", f"- Algorithm: {f['algorithm'] or 'unknown/not applicable'}; column: {f.get('column', 'not applicable')}", f"- Planning: {json.dumps(f['planning'])}", f"- Risk: {f['risk']}", f"- Evidence: `{html.escape(json.dumps(f.get('evidence'), ensure_ascii=False)[:500])}`", f"- Remediation: {html.escape(f['recommendation'])}"]
+        md += [f"## [{_markdown_text(f['severity'])}] {_markdown_text(f['rule'])} — {_markdown_text(subject)}", "", f"- ID: {f['id']}", f"- Source/status: {_markdown_text(f['source'])} / {_markdown_text(f['status'])}", f"- Category/purpose/confidence: {_markdown_text(f['category'])} / {_markdown_text(f['crypto_purpose'])} / {_markdown_text(f['confidence'])}", f"- Algorithm: {_markdown_text(f['algorithm'] or 'unknown/not applicable')}; column: {_markdown_text(f.get('column', 'not applicable'))}", f"- Planning: {_markdown_text(json.dumps(f['planning']))}", f"- Risk: {_markdown_text(f['risk'])}", f"- Evidence: {_markdown_text(json.dumps(f.get('evidence'), ensure_ascii=False)[:500])}", f"- Remediation: {_markdown_text(f['recommendation'])}"]
         if f.get("scripts"):
             md += [f"- Possible risk if run: {f['scripts']['possible_risk']}", f"- Remediation script: [{f['scripts']['remediate']}]({f['scripts']['remediate']})", f"- Undo script: [{f['scripts']['undo']}]({f['scripts']['undo']})"]
         else:
@@ -782,18 +1200,37 @@ body{font:16px/1.5 system-ui,sans-serif;max-width:1280px;margin:2rem auto;paddin
     page = page.replace("</style>", "[hidden]{display:none!important}</style>")
     page = page.replace("<table><thead>", "<table><caption>Findings, highest severity first</caption><thead>")
     page = page.replace("<th>", "<th scope='col'>")
+    script = re.search(r"<script>(.*?)</script>", page, re.S).group(1)
+    script_hash = base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode("ascii")
+    policy = f"default-src 'none'; script-src 'sha256-{script_hash}'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+    page = page.replace("<meta charset='utf-8'>", f"<meta charset='utf-8'><meta http-equiv='Content-Security-Policy' content=\"{policy}\">")
     write_text_atomic(outdir / "report.html", page)
     return report
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Read-only post-quantum readiness inventory")
+    parser.add_argument("--version", action="version", version=f"PQC Inventory {VERSION} (report schema {SCHEMA_VERSION})")
     sub = parser.add_subparsers(dest="command", required=True)
     scan = sub.add_parser("scan", help="scan selected Azure subscription and/or repository")
     scan.add_argument("--subscription", help="explicit Azure subscription ID; uses current az login")
     scan.add_argument("--repo", help="local repository or source tree to inspect")
     scan.add_argument("--out", default="./pqc-report", help="output directory (default: ./pqc-report)")
+    scan.add_argument("--timeout", type=_positive_integer, default=DEFAULT_TIMEOUT, help="collection time budget in seconds per source (default: 300)")
+    scan.add_argument("--max-entries", type=_positive_integer, default=DEFAULT_MAX_ENTRIES, help="repository file/directory entries enumerated before stopping (default: 100000)")
+    scan.add_argument("--max-findings", type=_finding_limit, default=DEFAULT_MAX_FINDINGS, help="findings per source, 1..10000 (default: 10000)")
+    scan.add_argument("--experimental-remediation-scripts", action="store_true", help="generate EXPERIMENTAL opt-in apply/undo scripts; excluded from production readiness")
+    verify = sub.add_parser("verify", help="verify report-bundle hashes; does not establish collection completeness or authenticity")
+    verify.add_argument("--out", default="./pqc-report", help="report directory to verify")
     args = parser.parse_args(argv)
+    if args.command == "verify":
+        try:
+            manifest = verify_report(args.out)
+        except (OSError, ValueError) as exc:
+            print(f"error: report verification failed ({type(exc).__name__}): {exc}", file=sys.stderr)
+            return 2
+        print(f"Verified report run {manifest['run_id']}; collection: {manifest['collection_status']}. Integrity is not authenticity or completeness.")
+        return 0
     if not args.subscription and not args.repo:
         scan.error("at least one of --subscription or --repo is required")
     findings, scope, coverage = [], [], []
@@ -803,7 +1240,9 @@ def main(argv=None):
                 continue
             scope.append(f"{source} {target}")
             try:
-                result = run_azure(target) if source == "azure" else scan_repo(target, exclude_paths=[args.out])
+                result = run_azure(target, timeout=args.timeout, max_findings=args.max_findings) if source == "azure" else scan_repo(
+                    target, exclude_paths=[args.out], timeout=args.timeout,
+                    max_entries=args.max_entries, max_findings=args.max_findings)
             except CollectionError as exc:
                 result = exc.result
                 print(f"error: {source}: {exc}", file=sys.stderr)
@@ -813,10 +1252,13 @@ def main(argv=None):
                 print(f"error: {source} collection failed ({type(exc).__name__}); check target and access", file=sys.stderr)
             findings.extend(result)
             coverage.append(result.coverage)
-        report = write_report(findings, args.out, scope, coverage)
+        report = write_report(findings, args.out, scope, coverage, experimental_scripts=args.experimental_remediation_scripts)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        print("error: collection interrupted; no new successful report is claimed", file=sys.stderr)
+        return 130
     print(f"Wrote {len(findings)} findings to {Path(args.out).resolve()}; collection: {report['collection_status']}")
     if report["collection_status"] != "complete":
         print("error: collection incomplete; inspect report coverage and diagnostics", file=sys.stderr)
