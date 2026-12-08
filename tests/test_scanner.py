@@ -191,7 +191,7 @@ class ScannerTests(unittest.TestCase):
 
     def test_windows_reparse_points_are_excluded_without_opening(self):
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
+            root = Path(temp).resolve()
             entry = unittest.mock.Mock()
             entry.name, entry.path = "junction", str(root / "junction")
             entry.stat.return_value.st_file_attributes = 0x400
