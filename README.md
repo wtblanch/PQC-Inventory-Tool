@@ -125,13 +125,13 @@ These screenshots use **invented demonstration data only**: no real repository o
 
 The dashboard opens with explicit collection status and factual summary cards. Candidate pathways include triage and hygiene guidance; their count is not a measure of PQC readiness.
 
-![Current synthetic HTML dashboard with collection status and cards for six observations, one high or critical finding, five scanned items and six candidate pathways](docs/images/sample-html-overview.png)
+![Current synthetic HTML dashboard with collection status and cards for six observations, one high or critical finding, five scanned items and six candidate pathways](docs/images/dashboard-overview-b2975500.png)
 
 **HTML: filtered triage workspace**
 
 Selecting **High** narrows the sample to one legacy-TLS observation. Search, source and category controls can be combined with severity filtering. The screenshots are static; interaction is available when you open a generated `report.html` in a browser.
 
-![Current light-theme triage workspace filtered to one high-severity synthetic TLS observation, showing search and source/category controls, risk context and remediation guidance](docs/images/sample-html-report.png)
+![Current light-theme triage workspace filtered to one high-severity synthetic TLS observation, showing search and source/category controls, risk context and remediation guidance](docs/images/dashboard-findings-2e0daf03.png)
 
 <details>
 <summary><strong>More dashboard views: coverage, charts and dark-mode migration guidance</strong></summary>
@@ -140,13 +140,13 @@ Selecting **High** narrows the sample to one legacy-TLS observation. Search, sou
 
 Per-source counts sit alongside category, cryptographic-purpose and confidence breakdowns. Collection diagnostics and scope remain expandable; the bars describe observations, not confirmed exposure.
 
-![Synthetic repository and Azure coverage cards alongside actual category, purpose and confidence counts from the six-finding fixture](docs/images/sample-html-coverage.png)
+![Synthetic repository and Azure coverage cards alongside actual category, purpose and confidence counts from the six-finding fixture](docs/images/dashboard-coverage-3d77ad49.png)
 
 **Dark theme and candidate migration playbook**
 
 This view combines an `Ed25519` search with repository and classical-quantum-exposure filters. The expanded candidate ML-DSA playbook separates prerequisites, staged steps, validation, rollback, blockers and dry-run helper commands. No command was executed by opening the report.
 
-![Dark-theme synthetic report showing combined Ed25519 filters and an expanded candidate signature-migration playbook with validation and rollback guidance](docs/images/sample-html-dark.png)
+![Dark-theme synthetic report showing combined Ed25519 filters and an expanded candidate signature-migration playbook with validation and rollback guidance](docs/images/dashboard-migration-dark-2b068510.png)
 
 </details>
 
