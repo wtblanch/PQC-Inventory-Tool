@@ -90,6 +90,40 @@ Outputs are `findings.json`, `report.md`, and `report.html` under the requested 
 
 Reports can include resource names, IDs, hostnames, repository roots, relative file paths, line numbers and one-based token columns (end column is exclusive). Repository evidence contains only matched tokens, never whole source lines or key bodies. Decode/read diagnostics contain reason codes and paths, not exception messages or source bytes. Store and share reports according to your organization's data handling rules.
 
+### Example reports (synthetic data)
+
+These screenshots use **invented demonstration data only**: no real repository or Azure environment was scanned. The sample contains six illustrative findings: one high, four review and one informational. Its `complete` collection status describes the example fixture, not a real environment or a clean/compliant result.
+
+**HTML: scope, collection coverage and summary**
+
+The standalone report starts with collection status, coverage accounting, finding breakdowns and prioritized next steps.
+
+![Synthetic HTML report showing declared scope, collection coverage, finding breakdowns and migration next steps](docs/images/sample-html-overview.png)
+
+**HTML: severity filtering and finding details**
+
+The actual HTML report provides clickable severity filters and expandable evidence and migration-planning details. The screenshot is a static view; interaction is available when you open a generated `report.html` in a browser.
+
+![Synthetic HTML findings showing severity filters, a legacy TLS observation and an RSA reference with risks and recommendations](docs/images/sample-html-report.png)
+
+<details>
+<summary><strong>Markdown export: source preview</strong></summary>
+
+The same sample exported as `report.md`, shown as Markdown source rather than a rendered document. The preview heading and yellow synthetic-data banner belong to the screenshot viewer, not to the exported file.
+
+![Source preview of the synthetic Markdown export with coverage counts, category breakdowns and prioritized next steps](docs/images/sample-markdown-report.png)
+
+</details>
+
+<details>
+<summary><strong>JSON export: machine-readable report</strong></summary>
+
+The same sample exported as `findings.json`, including schema/tool versions, explicit scope, read-only status and per-source coverage. This screenshot shows the beginning of the file; findings and planning metadata follow below. The preview heading and yellow banner belong to the screenshot viewer.
+
+![Synthetic JSON export showing schema version 2.0, explicit demonstration scope and repository and Azure coverage records](docs/images/sample-json-report.png)
+
+</details>
+
 ## Coverage, schema and exit status
 
 JSON schema version `2.0` adds `schema_version`, `run_id`, `collection_status`, `coverage`, `summary` and `prioritized_next_steps`. Existing `findings`, `scope`, `read_only` and tool-version fields remain. Findings add `id`, `category`, `crypto_purpose`, `algorithm`, `confidence` and `planning`. IDs are SHA-256-derived, independent of list order and generation time. Repository identity includes the resolved root, relative file, line, column, rule and token; moving a checkout or editing token locations changes IDs. Azure IDs use case-normalized resource identity plus rule, so a setting change retains the finding ID. The tool version and report schema version are separate.
