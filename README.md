@@ -13,7 +13,7 @@ The scanner uses only the Python standard library. Azure access is optional: rep
 - Repository observations with minimized token, line and column evidence, deterministic ordering, and stable finding IDs.
 - Explicitly scoped Azure Resource Graph inventory with bounded pagination, transient-only retries and allowlisted evidence.
 - Collection accounting that distinguishes successful collection from exclusions, unreadable files, failed pages and unknown service settings.
-- JSON for downstream processing, Markdown for review, and a self-contained HTML report with interactive severity filtering.
+- JSON for downstream processing, Markdown for review, and a self-contained HTML dashboard with visual breakdowns, combined filters, search and light/dark themes.
 - Category, cryptographic-purpose and confidence breakdowns; prioritized follow-up steps and explicitly unknown migration-planning fields.
 - Finding-specific Azure/application migration playbooks, with prerequisites, staged steps, validation, rollback, blockers and dated documentation references.
 - Per-source collection budgets, report-writer exclusion, completed-bundle integrity verification, and offline cross-platform CI.
@@ -99,7 +99,13 @@ Use `python pqc_inventory.py --version` for the tool and report-schema versions.
 
 Start with collection status and coverage, then triage the findings by severity and category. Review possible private-key material through the owning security process without copying its contents. Treat TLS/hash hygiene separately from classical quantum exposure: raising a TLS floor does not provide post-quantum key exchange.
 
-Outputs are `findings.json`, `report.md`, `report.html`, and `report-manifest.json` under the requested output directory. All three report formats include scope, collection coverage, severity/category/purpose/confidence breakdowns, limitations, and prioritized next steps. The standalone HTML report has keyboard-accessible severity buttons that filter findings and shows each finding's risk, remediation, minimized evidence, references, and migration-planning fields. Owner, triage, data-protection lifetime and dependency/client compatibility start as explicitly unknown or unreviewed; they are questions for the owning team, not inferred facts. There is no baseline-comparison feature or persistence of manually edited planning fields: export triage into your own tracking process.
+Outputs are `findings.json`, `report.md`, `report.html`, and `report-manifest.json` under the requested output directory. All three report formats include scope, collection coverage, severity/category/purpose/confidence breakdowns, limitations, and prioritized next steps. The standalone HTML dashboard presents collection status, factual metric cards, per-source coverage and observation-mix charts before the triage workspace. Counts are inventory facts, not readiness or compliance scores.
+
+In the HTML workspace, combine a keyboard-accessible severity button with source/category filters and a case-insensitive search of observed rule, algorithm, location, status and minimized evidence. Select the same severity again to turn it off, or use **Clear filters** to reset all four controls. Charts and metric cards always describe the entire report; the live result count describes the filtered findings. Each finding has a stable permalink and expandable evidence, owner-planning fields and a structured candidate playbook with prerequisites, proposed steps, validation, rollback, blockers and reference links.
+
+The dashboard adapts to narrow screens and includes a **Dark mode** toggle, visible keyboard focus, reduced-motion support and print styling. Its styles and behavior are embedded: no remote fonts, chart libraries, analytics or network requests are needed to view or filter it. Reference links are only followed when you choose them. With JavaScript disabled, all findings remain readable; filters and theme switching are unavailable. Filter/theme choices are temporary view state, not edits to inventory data or persisted triage.
+
+Owner, triage, data-protection lifetime and dependency/client compatibility start as explicitly unknown or unreviewed; they are questions for the owning team, not inferred facts. There is no baseline-comparison feature or persistence of manually edited planning fields: export triage into your own tracking process.
 
 Reports can include resource names, IDs, hostnames, repository roots, relative file paths, line numbers and one-based token columns (end column is exclusive). Repository evidence contains only matched tokens, never whole source lines or key bodies. Decode/read diagnostics contain reason codes and paths, not exception messages or source bytes. Store and share reports according to your organization's data handling rules.
 
@@ -113,24 +119,41 @@ On macOS/Linux use `python3 pqc_inventory.py verify --out ./pqc-report`. Verific
 
 ### Example reports (synthetic data)
 
-These screenshots use **invented demonstration data only**: no real repository or Azure environment was scanned. They show the earlier 0.2.0/schema-2.0 layout, not the current defaults or integrity manifest. The sample contains six illustrative findings: one high, four review and one informational. Its `complete` collection status describes the example fixture, not a real environment or a clean/compliant result.
+These screenshots use **invented demonstration data only**: no real repository or Azure environment was scanned. The HTML images are fresh browser captures of the current dashboard, generated with report schema `2.2` and experimental scripts disabled. The sample contains six illustrative findings: one high, four review and one informational. Its `complete` collection status and five scanned items describe the invented fixture, not a real environment or a clean/compliant result.
 
-**HTML: scope, collection coverage and summary**
+**HTML: dashboard overview**
 
-The standalone report starts with collection status, coverage accounting, finding breakdowns and prioritized next steps.
+The dashboard opens with explicit collection status and factual summary cards. Candidate pathways include triage and hygiene guidance; their count is not a measure of PQC readiness.
 
-![Synthetic HTML report showing declared scope, collection coverage, finding breakdowns and migration next steps](docs/images/sample-html-overview.png)
+![Current synthetic HTML dashboard with collection status and cards for six observations, one high or critical finding, five scanned items and six candidate pathways](docs/images/sample-html-overview.png)
 
-**HTML: severity filtering and finding details**
+**HTML: filtered triage workspace**
 
-The actual HTML report provides clickable severity filters and expandable evidence and migration-planning details. The screenshot is a static view; interaction is available when you open a generated `report.html` in a browser.
+Selecting **High** narrows the sample to one legacy-TLS observation. Search, source and category controls can be combined with severity filtering. The screenshots are static; interaction is available when you open a generated `report.html` in a browser.
 
-![Synthetic HTML findings showing severity filters, a legacy TLS observation and an RSA reference with risks and recommendations](docs/images/sample-html-report.png)
+![Current light-theme triage workspace filtered to one high-severity synthetic TLS observation, showing search and source/category controls, risk context and remediation guidance](docs/images/sample-html-report.png)
+
+<details>
+<summary><strong>More dashboard views: coverage, charts and dark-mode migration guidance</strong></summary>
+
+**Collection coverage and observation mix**
+
+Per-source counts sit alongside category, cryptographic-purpose and confidence breakdowns. Collection diagnostics and scope remain expandable; the bars describe observations, not confirmed exposure.
+
+![Synthetic repository and Azure coverage cards alongside actual category, purpose and confidence counts from the six-finding fixture](docs/images/sample-html-coverage.png)
+
+**Dark theme and candidate migration playbook**
+
+This view combines an `Ed25519` search with repository and classical-quantum-exposure filters. The expanded candidate ML-DSA playbook separates prerequisites, staged steps, validation, rollback, blockers and dry-run helper commands. No command was executed by opening the report.
+
+![Dark-theme synthetic report showing combined Ed25519 filters and an expanded candidate signature-migration playbook with validation and rollback guidance](docs/images/sample-html-dark.png)
+
+</details>
 
 <details>
 <summary><strong>Markdown export: source preview</strong></summary>
 
-The same sample exported as `report.md`, shown as Markdown source rather than a rendered document. The preview heading and yellow synthetic-data banner belong to the screenshot viewer, not to the exported file.
+Historical `report.md` source preview from version 0.2.0/schema 2.0 using the same invented fixture. Current exports also include migration playbooks and integrity metadata. The preview heading and yellow synthetic-data banner belong to the screenshot viewer, not to the exported file.
 
 ![Source preview of the synthetic Markdown export with coverage counts, category breakdowns and prioritized next steps](docs/images/sample-markdown-report.png)
 
@@ -139,7 +162,7 @@ The same sample exported as `report.md`, shown as Markdown source rather than a 
 <details>
 <summary><strong>JSON export: machine-readable report</strong></summary>
 
-The same sample exported as `findings.json`, including schema/tool versions, explicit scope, read-only status and per-source coverage. This screenshot shows the beginning of the file; findings and planning metadata follow below. The preview heading and yellow banner belong to the screenshot viewer.
+Historical `findings.json` preview from version 0.2.0/schema 2.0, including explicit scope, read-only status and per-source coverage. It is not the current schema; see the schema description below. This screenshot shows the beginning of the file. The preview heading and yellow banner belong to the screenshot viewer.
 
 ![Synthetic JSON export showing schema version 2.0, explicit demonstration scope and repository and Azure coverage records](docs/images/sample-json-report.png)
 

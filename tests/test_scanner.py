@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from html.parser import HTMLParser
 from pathlib import Path
 from unittest.mock import patch
 
@@ -381,44 +382,166 @@ class ScannerTests(unittest.TestCase):
             self.assertNotIn("<unsafe>", page)
             self.assertNotIn("javascript:", page)
             self.assertIn("[hidden]{display:none!important}", page)
-            self.assertIn("<th scope='col'>", page)
+            self.assertIn("<article class='finding severity-review'", page)
+            self.assertIn("aria-labelledby='findings-title'", page)
+
+    def test_dashboard_marks_empty_unknown_partial_and_failed_coverage(self):
+        examples = [
+            ([], "unknown"),
+            ([{"source": "repository", "target": "fixture", "status": "partial",
+               "discovered": 3, "scanned": 1, "failed": 1, "excluded": 1,
+               "reasons": {"read-failed": 1, "unsupported-extension": 1}}], "partial"),
+            ([{"source": "azure", "target": "fixture", "status": "failed", "failed": 1}], "failed"),
+        ]
+        for coverage, status in examples:
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as temp:
+                report = scanner.write_report([], temp, ["synthetic fixture"], coverage)
+                page = Path(temp, "report.html").read_text()
+                self.assertIn(f"Collection: {status}", page)
+                self.assertIn("No observations in this report", page)
+                self.assertIn("Review collection status, exclusions and limitations", page)
+                self.assertIn("not a readiness score", page)
+                self.assertNotIn("nan%", page)
+                self.assertNotIn("inf%", page)
+                if status == "unknown":
+                    self.assertIn("Coverage not supplied", page)
+                    self.assertIn("Coverage accounting not available", page)
+                elif status == "partial":
+                    self.assertIn("read failed: <b>1</b>", page)
+                    self.assertIn("unsupported extension: <b>1</b>", page)
+                    self.assertIn("<dt>Scanned</dt><dd>1</dd>", page)
+                else:
+                    self.assertIn("<dt>Scanned</dt><dd>unknown</dd>", page)
+                    self.assertIn("Coverage accounting not available", page)
+                self.assertEqual(scanner.verify_report(temp)["run_id"], report["run_id"])
+
+    def test_dashboard_does_not_turn_search_or_planning_text_into_markup(self):
+        class Elements(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.elements = []
+
+            def handle_starttag(self, tag, attributes):
+                self.elements.append((tag, dict(attributes)))
+
+        with tempfile.TemporaryDirectory() as temp:
+            hostile = "'><img src=https://example.invalid/x onerror=alert(1)></script><script>alert(2)</script>"
+            finding = {"source": "repository", "file": hostile, "line": 1,
+                       "rule": "classical-signature", "evidence": hostile, "severity": "review",
+                       "status": "pattern-match", "recommendation": hostile}
+            report = scanner.write_report([finding], temp, [hostile])
+            page = Path(temp, "report.html").read_text()
+            parser = Elements()
+            parser.feed(page)
+            self.assertEqual(sum(tag == "script" for tag, _ in parser.elements), 1)
+            self.assertFalse(any(tag == "img" for tag, _ in parser.elements))
+            self.assertFalse(any(key.startswith("on") for _, attrs in parser.elements for key in attrs))
+            row = next(attrs for tag, attrs in parser.elements if tag == "article" and "data-search" in attrs)
+            self.assertIn(hostile.lower(), row["data-search"])
+            self.assertEqual(row["id"], report["findings"][0]["id"])
+            self.assertIn("Design classical-signature migration to ML-DSA", page)
+            self.assertIn("Owner &amp; migration planning", page)
+            ids = [attrs["id"] for _, attrs in parser.elements if "id" in attrs]
+            self.assertEqual(len(ids), len(set(ids)))
 
     @unittest.skipUnless(shutil.which("node"), "Node.js not installed for report JavaScript smoke test")
-    def test_html_severity_filter_and_clear_execute(self):
+    def test_html_combined_filters_clear_empty_state_and_theme_execute(self):
+        class Dashboard(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.buttons, self.rows, self.ids = [], [], []
+
+            def handle_starttag(self, tag, attributes):
+                attrs = dict(attributes)
+                if "id" in attrs:
+                    self.ids.append(attrs["id"])
+                dataset = {key[5:]: value for key, value in attrs.items() if key.startswith("data-")}
+                if tag == "button" and "bar-filter" in attrs.get("class", "").split():
+                    self.buttons.append(dataset)
+                elif tag == "article" and "finding" in attrs.get("class", "").split():
+                    self.rows.append(dataset)
+
         with tempfile.TemporaryDirectory() as temp:
             f = {"source": "repository", "file": "fixture.py", "line": 1, "rule": "weak-hash",
                  "severity": "review", "status": "pattern-match", "evidence": "MD5", "recommendation": "Review"}
-            scanner.write_report([f, {**f, "severity": "high", "rule": "legacy-tls"}], temp, ["fixture"])
+            scanner.write_report([f, {**f, "source": "azure", "file": "endpoint", "severity": "high",
+                                      "rule": "legacy-tls", "evidence": "TLS1.0"}], temp, ["fixture"])
             page = Path(temp, "report.html").read_text()
             script = page.split("<script>", 1)[1].split("</script>", 1)[0]
+            dashboard = Dashboard()
+            dashboard.feed(page)
             harness = r"""
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-function element(severity) {
-  return {dataset:{severity}, attrs:{'aria-pressed':'false'}, events:{}, hidden:false,
+function element(dataset = {}) {
+  return {dataset, attrs:{'aria-pressed':'false'}, events:{}, hidden:false, value:'',
     addEventListener(event, fn) { this.events[event] = fn; },
     getAttribute(key) { return this.attrs[key]; },
     setAttribute(key, value) { this.attrs[key] = value; }};
 }
-const buttons = [element('review'), element('high')], rows = [element('review'), element('high')];
-const clear = element(''), status = {};
+const fixture = JSON.parse(process.argv[2]);
+const buttons = fixture.buttons.map(element), rows = fixture.rows.map(element);
+const elements = Object.fromEntries(fixture.ids.map(id => [id, element()]));
 const document = {
-  querySelectorAll: selector => selector === '.bar-filter' ? buttons : rows,
-  getElementById: id => id === 'clear-filter' ? clear : status
+  documentElement: {dataset: {}},
+  querySelectorAll(selector) {
+    assert.ok(['.bar-filter', '.finding'].includes(selector));
+    return selector === '.bar-filter' ? buttons : rows;
+  },
+  getElementById(id) { assert.ok(id in elements, id); return elements[id]; }
 };
 vm.runInNewContext(process.argv[1], {document});
-buttons[0].events.click();
-assert.deepEqual(rows.map(row=>row.hidden), [false,true]);
-assert.equal(buttons[0].attrs['aria-pressed'], 'true');
-buttons[0].events.click();
-assert.deepEqual(rows.map(row=>row.hidden), [false,false]);
-buttons[1].events.click();
-assert.deepEqual(rows.map(row=>row.hidden), [true,false]);
+const clear = elements['clear-filter'], status = elements['filter-status'];
+const search = elements['finding-search'], source = elements['source-filter'];
+const category = elements['category-filter'], empty = elements['no-results'];
+const review = buttons.find(button => button.dataset.severity === 'review');
+const high = buttons.find(button => button.dataset.severity === 'high');
+const visible = () => rows.filter(row => !row.hidden).map(row => row.dataset.severity);
+assert.deepEqual(visible(), ['high','review']);
+assert.equal(empty.hidden, true);
+review.events.click();
+assert.deepEqual(visible(), ['review']);
+assert.equal(review.attrs['aria-pressed'], 'true');
+review.events.click();
+assert.deepEqual(visible(), ['high','review']);
+high.events.click();
+assert.deepEqual(visible(), ['high']);
 clear.events.click();
-assert.deepEqual(rows.map(row=>row.hidden), [false,false]);
 assert.equal(status.textContent, 'Showing all findings');
+search.value = ' FiXtUrE.Py '; search.events.input();
+assert.deepEqual(visible(), ['review']);
+source.value = 'azure'; source.events.change();
+assert.deepEqual(visible(), []);
+assert.equal(empty.hidden, false);
+assert.equal(status.textContent, 'Showing 0 of 2 findings');
+source.value = ''; source.events.change();
+category.value = 'hash-hygiene'; category.events.change();
+assert.deepEqual(visible(), ['review']);
+high.events.click();
+assert.deepEqual(visible(), []);
+assert.equal(empty.hidden, false);
+clear.events.click();
+assert.deepEqual(visible(), ['high','review']);
+assert.equal(empty.hidden, true);
+assert.equal(search.value, '');
+assert.equal(source.value, '');
+assert.equal(category.value, '');
+assert.ok(buttons.every(button => button.attrs['aria-pressed'] === 'false'));
+search.value = 'md5'; search.events.input();
+assert.deepEqual(visible(), ['review']);
+const theme = elements['theme-toggle'];
+theme.events.click();
+assert.equal(document.documentElement.dataset.theme, 'dark');
+assert.equal(theme.attrs['aria-pressed'], 'true');
+assert.deepEqual(visible(), ['review']);
+theme.events.click();
+assert.equal(document.documentElement.dataset.theme, 'light');
+assert.equal(theme.attrs['aria-pressed'], 'false');
 """
-            subprocess.run(["node", "-e", harness, script], check=True, capture_output=True, text=True, timeout=30)
+            fixture = {"buttons": dashboard.buttons, "rows": dashboard.rows, "ids": dashboard.ids}
+            result = subprocess.run(["node", "-e", harness, script, json.dumps(fixture)],
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_regeneration_preserves_prior_scripts_and_rollback_state(self):
         with tempfile.TemporaryDirectory() as temp:

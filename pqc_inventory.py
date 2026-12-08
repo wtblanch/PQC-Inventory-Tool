@@ -1064,6 +1064,284 @@ def verify_report(outdir):
     return manifest
 
 
+def _html_report(report):
+    esc = lambda value: html.escape(str(value), quote=True)
+    findings, summary = report["findings"], report["summary"]
+    pretty = lambda value: str(value).replace("-", " ").replace("_", " ")
+    counts = {level: summary["by_severity"].get(level, 0) for level in SEVERITIES}
+    largest = max(counts.values(), default=0)
+    severity_chart = "".join(
+        f"<button class='bar-filter severity-{level}' type='button' data-severity='{level}' aria-pressed='false' "
+        f"aria-label='Filter by {level}: {counts[level]} findings'><span class='severity-name'><i></i>{level.title()}</span>"
+        f"<b>{counts[level]}</b><span class='track'><span style='width:{counts[level] * 100 / largest if largest else 0:.1f}%'></span></span></button>"
+        for level in SEVERITIES
+    )
+
+    def breakdown(field, title):
+        values = summary[field]
+        rows = "".join(
+            f"<div class='mix-row'><div><span>{esc(pretty(name))}</span><b>{count}</b></div>"
+            f"<span class='mix-track'><span style='width:{count * 100 / len(findings) if findings else 0:.1f}%'></span></span></div>"
+            for name, count in values.items()
+        )
+        return f"<div class='breakdown'><h3>{esc(title)}</h3>{rows or '<p class=muted>No observations to summarize.</p>'}</div>"
+
+    coverage_cards = []
+    for source in report["coverage"]:
+        status = source.get("status", "unknown")
+        counters = "".join(
+            f"<div><dt>{label}</dt><dd>{esc(source.get(key, 'unknown'))}</dd></div>"
+            for key, label in (("discovered", "Discovered"), ("scanned", "Scanned"),
+                               ("excluded", "Excluded"), ("failed", "Failed"))
+        )
+        reasons = "".join(
+            f"<li>{esc(pretty(reason))}: <b>{esc(count)}</b></li>"
+            for reason, count in sorted(source.get("reasons", {}).items())
+        )
+        notes = f"<ul class='collection-notes' aria-label='Collection reasons'>{reasons}</ul>" if reasons else ""
+        coverage_cards.append(
+            f"<article class='source-card'><div class='source-heading'><h3>{esc(pretty(source['source']))}</h3>"
+            f"<span class='collection-badge status-{esc(status)}'>{esc(status)}</span></div>"
+            f"<code class='source-target'>{esc(source['target'])}</code><dl class='coverage-counts'>{counters}</dl>{notes}"
+            f"<details><summary>Collection detail &amp; diagnostics</summary><pre>{esc(json.dumps(source, indent=2))}</pre></details></article>"
+        )
+    coverage_html = "".join(coverage_cards) or (
+        "<div class='empty-coverage'><h3>Coverage not supplied</h3>"
+        "<p>Collection is unknown. Finding counts cannot establish what was inspected or missed.</p></div>"
+    )
+    scope_html = "".join(f"<li><code>{esc(value)}</code></li>" for value in report["scope"])
+    titles = {
+        "classical-key-exchange": "Classical public-key reference",
+        "classical-signature": "Classical signature reference",
+        "legacy-tls": "Legacy TLS reference",
+        "weak-hash": "Hash purpose needs review",
+        "private-key-file": "Possible private-key material",
+        "obsolete-pqc-draft": "PQC draft interoperability review",
+        "sql-server-tls-floor": "SQL server TLS floor",
+        "apim-legacy-tls-flags": "API Management protocol settings",
+        "frontdoor-domain-review": "Front Door key exchange review",
+        "keyvault-key-inventory-gap": "Key Vault inventory gap",
+        "service-crypto-review": "Service cryptography review",
+    }
+
+    def playbook(plan):
+        blocks = []
+        for field, title in (("prerequisites", "Before you start"), ("steps", "Proposed path"),
+                             ("validation", "Validate the outcome"), ("rollback", "Rollback considerations"),
+                             ("blockers", "Resolve before deployment")):
+            tag = "ol" if field == "steps" else "ul"
+            items = "".join(f"<li>{esc(value)}</li>" for value in plan[field])
+            blocks.append(f"<section><h5>{title}</h5><{tag}>{items}</{tag}></section>")
+        if plan["helper_commands"]:
+            commands = "\n".join(plan["helper_commands"])
+            blocks.append(f"<section><h5>Helper commands &middot; dry-run first</h5><pre>{esc(commands)}</pre></section>")
+        references = "".join(f"<li><a rel='noreferrer' href='{esc(url)}'>{esc(url)}</a></li>" for url in plan["references"])
+        return (
+            f"<h4 class='playbook-title'>{esc(plan['title'])}</h4>"
+            f"<p class='playbook-note'>Candidate only &middot; no automatic migration &middot; owner validation required.<br>"
+            f"Path: <code>{esc(plan['path_id'])}</code> &middot; {esc(pretty(plan['kind']))} &middot; documentation checked {esc(plan['documentation_checked'])}</p>"
+            f"<div class='playbook-grid'>{''.join(blocks)}</div><h5>First-party references</h5><ul class='references'>{references}</ul>"
+        )
+
+    cards = []
+    for finding in findings:
+        severity = finding["severity"] if finding["severity"] in SEVERITIES else "unknown"
+        subject = finding.get("resource_id") or f"{finding.get('file', '')}:{finding.get('line', '')}:{finding.get('column', '')}"
+        search = " ".join(str(finding.get(key, "")) for key in (
+            "rule", "source", "status", "category", "crypto_purpose", "algorithm", "evidence")) + " " + subject
+        planning = "".join(
+            f"<div><dt>{esc(pretty(key))}</dt><dd>{esc(value)}</dd></div>"
+            for key, value in finding["planning"].items()
+        )
+        automation = f"<p class='automation-note'>{esc(finding.get('automation_note', ''))}</p>"
+        if finding["scripts"]:
+            automation = (
+                f"<div class='script-warning'><strong>Experimental scripts &middot; not a PQC migration</strong>"
+                f"<p>{esc(finding['scripts']['possible_risk'])}</p>"
+                f"<a href='{esc(finding['scripts']['remediate'])}'>Remediation script (dry-run by default)</a>"
+                f" &middot; <a href='{esc(finding['scripts']['undo'])}'>Undo script</a></div>"
+            )
+        reference = (
+            f"<a rel='noreferrer' href='{esc(finding['reference'])}'>Reference guidance &rarr;</a>"
+            if finding.get("reference") else ""
+        )
+        cards.append(
+            f"<article class='finding severity-{severity}' id='{esc(finding['id'])}' "
+            f"data-severity='{severity}' data-source='{esc(finding['source'])}' data-category='{esc(finding['category'])}' data-search='{esc(search.lower())}'>"
+            f"<div class='finding-top'><div class='finding-tags'><span class='badge severity-{severity}'>{esc(severity)}</span>"
+            f"<span class='source-tag'>{esc(finding['source'])}</span>"
+            f"<span class='algorithm-tag'>{esc(finding['algorithm'] or 'algorithm unknown')}</span></div>"
+            f"<a class='permalink' href='#{esc(finding['id'])}' aria-label='Link to finding {esc(finding['id'])}'>#{esc(finding['id'][-8:])}</a></div>"
+            f"<h3>{esc(titles.get(finding['rule'], pretty(finding['rule'])))}</h3>"
+            f"<p class='finding-subject'><code>{esc(subject)}</code></p>"
+            f"<div class='finding-meta'><span>{esc(pretty(finding['category']))}</span>"
+            f"<span>{esc(pretty(finding['crypto_purpose']))}</span><span>{esc(pretty(finding['confidence']))}</span>"
+            f"<span>{esc(pretty(finding['status']))}</span></div>"
+            f"<div class='finding-brief'><section><h4>Risk context</h4><p>{esc(finding['risk'])}</p></section>"
+            f"<section><h4>Remediation guidance</h4><p>{esc(finding['recommendation'])}</p></section></div>{automation}"
+            f"<div class='finding-details'><details><summary>Minimized evidence</summary><pre>{esc(json.dumps(finding.get('evidence'), ensure_ascii=False, indent=2))}</pre></details>"
+            f"<details><summary>Owner &amp; migration planning</summary><dl class='planning-fields'>{planning}</dl></details>"
+            f"<details class='migration-playbook'><summary>Candidate migration playbook <span>Explore the path &rarr;</span></summary>"
+            f"{playbook(finding['migration_plan'])}</details></div>"
+            f"<footer class='finding-footer'><code>{esc(finding['rule'])}</code>{reference}</footer></article>"
+        )
+    source_options = "".join(f"<option value='{esc(source)}'>{esc(pretty(source).title())}</option>" for source in sorted({f["source"] for f in findings}))
+    category_options = "".join(f"<option value='{esc(category)}'>{esc(pretty(category).title())}</option>" for category in summary["by_category"])
+    steps = [re.sub(r"^\d+\.\s*", "", step) for step in report["prioritized_next_steps"]]
+    next_steps = "".join(f"<li><span>{number}</span><p>{esc(step)}</p></li>" for number, step in enumerate(steps, 1))
+    limitations = "".join(f"<li>{esc(value)}</li>" for value in report["limitations"])
+    scanned = (
+        sum(c["scanned"] for c in report["coverage"])
+        if report["coverage"] and all(type(c.get("scanned")) is int for c in report["coverage"]) else None
+    )
+    paths = len({finding["migration_plan"]["path_id"] for finding in findings})
+    metrics = "".join(
+        f"<article class='metric'><span>{label}</span><strong>{value}</strong><small>{caption}</small></article>"
+        for label, value, caption in (
+            ("Observations", len(findings), "Candidates to investigate, not confirmed vulnerabilities"),
+            ("High / critical", counts["high"] + counts["critical"], "Triage priority, not an exposure score"),
+            ("Items scanned", scanned if scanned is not None else "&mdash;", "Within the declared collection policy" if scanned is not None else "Coverage accounting not available"),
+            ("Candidate pathways", paths, "Owner validation required before deployment"),
+        )
+    )
+    style = """
+:root{color-scheme:light;--page:#f2f5fa;--panel:#fff;--soft:#f6f8fc;--ink:#17243b;--muted:#5d6b82;--line:#dce4ef;--accent:#365fca;--shadow:0 6px 26px #162b4c08;--hero:#111e36}
+:root[data-theme=dark]{color-scheme:dark;--page:#101724;--panel:#182233;--soft:#1e2b3f;--ink:#edf2fc;--muted:#b0bfd5;--line:#324157;--accent:#9ab8ff;--shadow:0 8px 26px #0002;--hero:#101c32}
+*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:100px}body{margin:0;background:var(--page);color:var(--ink);font:15px/1.6 'Segoe UI Variable','Segoe UI',system-ui,sans-serif}
+a{color:var(--accent);text-underline-offset:3px}button,input,select{font:inherit}button,select{cursor:pointer}button:focus-visible,a:focus-visible,summary:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--accent);outline-offset:4px}
+button{color:inherit}h1,h2,h3,h4,h5,p{margin:0}h2{font-size:24px;letter-spacing:-.7px;line-height:1.3}h3{font-size:18px;line-height:1.4}h4,h5{font-size:12px;letter-spacing:.07em;text-transform:uppercase}code{font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--soft);border:1px solid var(--line);border-radius:10px;padding:16px;max-height:360px;overflow:auto;font:12px/1.7 ui-monospace,Consolas,monospace}
+[hidden]{display:none!important}.muted{color:var(--muted)}.shell{width:min(1240px,100% - 64px);margin:auto}.skip-link{position:fixed;top:-100px;left:20px;z-index:20;background:var(--panel);padding:12px}.skip-link:focus{top:12px}
+.topbar{position:sticky;top:0;z-index:10;background:var(--panel);border-bottom:1px solid var(--line)}.topbar .shell{min-height:72px;display:flex;align-items:center;justify-content:space-between;gap:24px}.brand{display:flex;align-items:center;gap:12px;color:var(--ink);text-decoration:none;font-size:16px;font-weight:750;letter-spacing:-.5px}.brand-mark{display:grid;place-items:center;width:34px;height:34px;border-radius:11px;background:#365fca;color:white;font-size:12px;letter-spacing:1px;box-shadow:0 4px 12px #365fca35}.brand small{font-size:11px;font-weight:500;letter-spacing:.1em;color:var(--muted);border-left:1px solid var(--line);padding-left:12px}
+.nav-links{display:flex;align-items:center;gap:24px}.nav-links a{font-size:13px;font-weight:600;color:var(--muted);text-decoration:none}.nav-links a:hover{color:var(--accent)}.button{border:1px solid var(--line);background:var(--panel);border-radius:9px;padding:9px 14px;font-size:12px;font-weight:650;transition:background .15s,transform .15s}.button:hover{background:var(--soft);transform:translateY(-1px)}#theme-toggle[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:var(--page)}
+main{padding:32px 0 56px}.hero{position:relative;overflow:hidden;padding:38px 42px;border-radius:22px;background:radial-gradient(ellipse at 93% 20%,#284b6f 0,transparent 52%),linear-gradient(115deg,var(--hero),#17334e);color:#fff;display:flex;align-items:center;justify-content:space-between;gap:36px}.hero:after{content:'';position:absolute;right:-45px;top:-90px;width:340px;height:340px;border:1px solid #ffffff0f;border-radius:50%;box-shadow:0 0 0 45px #ffffff04,0 0 0 90px #ffffff03;pointer-events:none}
+.eyebrow{font-size:10px;letter-spacing:.17em;font-weight:750;text-transform:uppercase;color:#9eb8de;margin-bottom:12px}.hero h1{font-size:44px;line-height:1.12;letter-spacing:-1.8px;font-weight:720}.hero-description{max-width:570px;font-size:14px;color:#c5d5e9;margin-top:16px}.hero-side{min-width:220px;position:relative;z-index:1}.hero-side p{font-size:12px;color:#c5d5e9;margin:12px 0 18px;max-width:235px}.hero-link{display:inline-flex;align-items:center;gap:22px;color:#fff;text-decoration:none;font-size:12px;font-weight:650;border-bottom:1px solid #7494b5;padding-bottom:5px}
+.collection-badge{display:inline-flex;align-items:center;gap:7px;padding:5px 10px;border:1px solid var(--line);border-radius:999px;font-size:10px;letter-spacing:.04em;font-weight:750;text-transform:uppercase;background:var(--soft)}.collection-badge:before{content:'';width:6px;height:6px;border-radius:50%;background:#687b96}.hero .collection-badge{color:#d6e8fa;background:#ffffff0b;border-color:#7899ba55}.status-complete:before{background:#40bfa5}.status-partial:before{background:#de9a35}.status-failed:before{background:#e16e6a}
+.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;margin:20px 0 32px}.metric{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px 22px;box-shadow:var(--shadow)}.metric>span{display:block;font-size:11px;text-transform:uppercase;letter-spacing:.07em;font-weight:650;color:var(--muted)}.metric strong{display:block;font-size:38px;line-height:1.35;letter-spacing:-1.5px;font-weight:720;margin:5px 0}.metric small{display:block;font-size:11px;color:var(--muted);line-height:1.5;max-width:220px}
+.section-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:20px;margin-bottom:20px}.section-heading p{font-size:13px;color:var(--muted);margin-top:5px}.section-label{font-size:10px;color:var(--accent);font-weight:750;text-transform:uppercase;letter-spacing:.12em;margin-bottom:7px}.panel{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:26px;box-shadow:var(--shadow);min-width:0}.overview-grid{display:grid;grid-template-columns:1.1fr 1fr;gap:20px;align-items:start}.panel h2{font-size:20px}.panel-intro{font-size:12px;color:var(--muted);margin:7px 0 20px}
+.source-card{border:1px solid var(--line);border-radius:12px;padding:17px;margin-top:14px;background:var(--panel)}.source-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}.source-heading h3{text-transform:capitalize;font-size:14px}.source-target{display:block;color:var(--muted);margin:10px 0;font-size:11px}.coverage-counts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:15px 0}.coverage-counts dt{font-size:10px;color:var(--muted)}.coverage-counts dd{margin:3px 0 0;font-size:22px;letter-spacing:-.5px;font-weight:650}.source-card summary{font-size:11px;color:var(--muted)}.source-card pre{margin-bottom:0}.scope-details{border-top:1px solid var(--line);margin-top:20px;padding-top:16px}.scope-details summary{font-size:12px;font-weight:600}.scope-details ul{padding-left:20px}.empty-coverage{background:var(--soft);padding:20px;border-radius:12px}.empty-coverage h3{font-size:15px}.empty-coverage p{color:var(--muted);font-size:13px;margin-top:8px}
+.collection-notes{display:flex;flex-wrap:wrap;gap:6px;list-style:none;padding:0;margin:12px 0;font-size:10px;color:var(--muted)}.collection-notes li{background:var(--soft);border:1px solid var(--line);border-radius:5px;padding:2px 6px}.playbook-title{font-size:15px;letter-spacing:0;text-transform:none;margin:8px 0 12px}
+.breakdown h3{font-size:11px;color:var(--muted);font-weight:650;text-transform:uppercase;letter-spacing:.06em;margin-bottom:13px}.mix-row{margin-top:13px}.mix-row>div{display:flex;justify-content:space-between;gap:15px;font-size:12px}.mix-row>div span{text-transform:capitalize}.mix-row b{font-size:12px}.mix-track{display:block;height:5px;background:var(--soft);border-radius:8px;margin-top:7px;overflow:hidden}.mix-track span{display:block;background:linear-gradient(90deg,#4265c6,#60a2ba);height:100%;border-radius:8px}.breakdown-small{display:grid;grid-template-columns:1fr 1fr;gap:22px;margin-top:24px;padding-top:22px;border-top:1px solid var(--line)}
+.findings-section{margin-top:36px}.chart{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px;margin-bottom:18px}.bar-filter{border:1px solid var(--line);border-radius:11px;background:var(--panel);padding:13px 15px;text-align:left;position:relative;min-width:0;transition:border-color .15s,transform .15s}.bar-filter:hover{transform:translateY(-2px);border-color:var(--sev)}.bar-filter[aria-pressed=true]{border-color:var(--sev);outline:2px solid var(--sev);outline-offset:2px;background:var(--tint)}.severity-name{display:flex;align-items:center;gap:6px;font-size:10px;color:var(--muted);font-weight:650;text-transform:uppercase;letter-spacing:.03em}.severity-name i{height:6px;width:6px;background:var(--sev);border-radius:50%;flex:none}.bar-filter b{display:block;font-size:25px;line-height:1.5;font-weight:680;letter-spacing:-.7px}.track{display:block;height:3px;background:var(--soft);border-radius:6px;overflow:hidden}.track span{display:block;height:100%;background:var(--sev)}
+.severity-critical{--sev:#a32244;--tint:#fff0f4}.severity-high{--sev:#b63c32;--tint:#fff1ed}.severity-medium{--sev:#92620d;--tint:#fff8e6}.severity-review{--sev:#365fbd;--tint:#edf3ff}.severity-info{--sev:#187462;--tint:#eaf8f3}.severity-unknown{--sev:#5a697d;--tint:#eff2f7}
+[data-theme=dark] .severity-critical{--sev:#ff9db7;--tint:#3d2534}[data-theme=dark] .severity-high{--sev:#ffad9e;--tint:#3d2c2d}[data-theme=dark] .severity-medium{--sev:#eac67f;--tint:#393325}[data-theme=dark] .severity-review{--sev:#a7c3ff;--tint:#253452}[data-theme=dark] .severity-info{--sev:#89d7be;--tint:#203c39}[data-theme=dark] .severity-unknown{--sev:#bbc9dd;--tint:#303d50}
+.toolbar{display:flex;flex-wrap:wrap;align-items:end;gap:12px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin:0 0 12px;position:sticky;top:83px;z-index:5;box-shadow:var(--shadow)}.toolbar label{display:block;font-size:10px;text-transform:uppercase;letter-spacing:.06em;font-weight:650;color:var(--muted);margin-bottom:6px}.search-control{flex:1;min-width:190px}.select-control{flex:0 1 190px;min-width:140px}.toolbar input,.toolbar select{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:8px;color:var(--ink);background:var(--soft);font-size:12px;min-height:40px}.toolbar .button{min-height:40px}.filter-caption{display:flex;justify-content:space-between;align-items:center;gap:15px;color:var(--muted);font-size:11px;margin:12px 2px 18px}.filter-caption span:last-child{text-align:right}
+.finding{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--sev);border-radius:14px;padding:25px 28px;margin-top:16px;box-shadow:var(--shadow);min-width:0;scroll-margin-top:185px}.finding-top{display:flex;align-items:center;justify-content:space-between;gap:15px;margin-bottom:14px}.finding-tags{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.badge,.source-tag,.algorithm-tag{font-size:10px;font-weight:650;border-radius:6px;padding:4px 8px}.badge{background:var(--tint);color:var(--sev);text-transform:capitalize}.source-tag{color:var(--muted);background:var(--soft);text-transform:uppercase;letter-spacing:.04em}.algorithm-tag{color:var(--muted);border:1px solid var(--line);font-family:ui-monospace,Consolas,monospace}.permalink{font:10px ui-monospace,Consolas,monospace;color:var(--muted);text-decoration:none;flex:none}.finding h3{font-size:21px;letter-spacing:-.4px}.finding-subject{margin-top:7px;color:var(--muted);overflow-wrap:anywhere}.finding-meta{display:flex;flex-wrap:wrap;gap:7px 16px;margin-top:13px;font-size:10px;color:var(--muted)}.finding-meta span{text-transform:capitalize}.finding-meta span+span:before{content:'';display:inline-block;width:3px;height:3px;background:var(--line);border-radius:50%;margin:0 10px 3px 0}
+.finding-brief{display:grid;grid-template-columns:1fr 1fr;gap:30px;margin:22px 0 15px;padding-top:20px;border-top:1px solid var(--line)}.finding-brief h4{font-size:10px;color:var(--muted);margin-bottom:9px}.finding-brief p{font-size:13px;line-height:1.75}.automation-note{font-size:11px;color:var(--muted);background:var(--soft);border-radius:8px;padding:11px 13px}.script-warning{font-size:12px;padding:15px;border:1px solid #ca873b;border-radius:9px}.script-warning p{margin:8px 0}
+.finding-details{margin-top:17px;border-top:1px solid var(--line)}details>summary{cursor:pointer;list-style-position:outside;padding:12px 0;margin-left:15px;font-size:12px;font-weight:600}details>summary::marker{color:var(--muted)}.finding-details>details+details{border-top:1px solid var(--line)}.finding-details pre{margin-top:3px}.migration-playbook>summary{display:list-item}.migration-playbook>summary span{float:right;font-size:10px;color:var(--accent);font-weight:500}.planning-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px;background:var(--soft);padding:18px;border-radius:10px;margin:4px 0 14px}.planning-fields dt{font-size:10px;text-transform:capitalize;color:var(--muted)}.planning-fields dd{margin:4px 0 0;font-size:12px;overflow-wrap:anywhere}.playbook-note{font-size:11px;color:var(--muted);background:var(--soft);padding:15px;border-radius:9px;margin:5px 0 20px}.playbook-grid{display:grid;grid-template-columns:1fr 1fr;gap:24px}.playbook-grid h5,.migration-playbook>h5{font-size:10px;color:var(--muted);margin:0 0 10px}.playbook-grid ul,.playbook-grid ol,.references{padding-left:20px;margin:0;font-size:12px}.playbook-grid li,.references li{padding-left:3px;margin:8px 0}.playbook-grid pre{margin:0;font-size:11px}.references{margin:12px 0 18px;overflow-wrap:anywhere}.migration-playbook>h5{margin-top:22px}.finding-footer{display:flex;justify-content:space-between;align-items:center;gap:20px;border-top:1px solid var(--line);margin-top:6px;padding-top:14px;color:var(--muted)}.finding-footer code,.finding-footer a{font-size:10px}
+.empty-state{text-align:center;border:1px dashed var(--line);border-radius:14px;padding:48px 24px;background:var(--panel);color:var(--muted)}.empty-symbol{display:grid;place-items:center;width:46px;height:46px;border-radius:14px;background:var(--soft);color:var(--accent);font-size:24px;margin:0 auto 15px}.empty-state h3{color:var(--ink);margin-bottom:8px}.empty-state p{font-size:13px}
+.next-section{margin-top:40px}.roadmap{list-style:none;padding:0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:18px 0 30px}.roadmap li{display:flex;align-items:start;gap:13px;border:1px solid var(--line);border-radius:12px;padding:19px;background:var(--panel)}.roadmap li>span{display:grid;place-items:center;flex:none;width:25px;height:25px;border-radius:8px;background:var(--soft);color:var(--accent);font-size:11px;font-weight:750}.roadmap p{font-size:12px;color:var(--muted);line-height:1.7}.limitations{padding:6px 22px;border:1px solid var(--line);border-radius:12px;background:var(--panel)}.limitations summary{font-size:13px}.limitations ul{font-size:12px;line-height:1.8;padding:0 18px 15px;color:var(--muted)}.limitations li{margin:12px 0}.report-footer{display:flex;flex-wrap:wrap;justify-content:space-between;gap:15px;color:var(--muted);font-size:10px;margin-top:28px;padding-top:20px;border-top:1px solid var(--line)}.report-footer nav{display:flex;gap:16px}.run-meta{display:flex;flex-wrap:wrap;gap:7px 20px;font-size:10px;color:var(--muted);margin:18px 3px 0}.run-meta code{font-size:10px}
+@media(max-width:1000px){.hero h1{font-size:36px}.overview-grid{grid-template-columns:1fr}.source-cards{display:grid;grid-template-columns:1fr 1fr;gap:14px}.source-card{margin-top:0}.source-target{min-height:36px}.metrics{gap:12px}.metric{padding:18px}.roadmap{grid-template-columns:1fr 1fr}}
+@media(max-width:700px){.shell{width:calc(100% - 32px)}.topbar{position:static}.topbar .shell{min-height:68px;flex-wrap:wrap;gap:14px;padding:15px 0}.brand small{display:none}.nav-links{gap:16px}.nav-links a{display:none}main{padding-top:18px}.hero{padding:27px 24px;display:block;border-radius:16px}.hero h1{font-size:34px;letter-spacing:-1.3px}.hero-side{margin-top:24px}.hero-side p{max-width:none}.hero-description{font-size:13px}.metrics{grid-template-columns:1fr 1fr;margin-bottom:26px}.metric strong{font-size:31px}.metric small{font-size:10px}.metric>span{font-size:10px}.panel{padding:20px}.source-cards{display:block}.source-card{margin-top:13px}.breakdown-small{gap:16px}.chart{grid-template-columns:repeat(3,minmax(0,1fr))}.bar-filter{padding:11px}.toolbar{position:static;gap:10px;padding:13px}.search-control{flex-basis:100%}.select-control{flex:1;min-width:110px}.toolbar .button{width:100%}.filter-caption{display:block}.filter-caption span{display:block;margin:4px 0}.filter-caption span:last-child{text-align:left}.finding{padding:21px 18px;scroll-margin-top:20px}.finding h3{font-size:19px}.finding-brief,.playbook-grid{grid-template-columns:1fr;gap:18px}.migration-playbook>summary span{display:none}.finding-footer{flex-wrap:wrap;gap:10px}.roadmap{grid-template-columns:1fr}.section-heading{display:block}.planning-fields{grid-template-columns:1fr}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*,*:before,*:after{transition:none!important;animation:none!important}}
+@media print{:root,:root[data-theme=dark]{color-scheme:light;--page:#fff;--panel:#fff;--soft:#f4f4f4;--ink:#111;--muted:#444;--line:#bbb;--accent:#24549b}.topbar,.toolbar,.chart,.filter-caption,.hero-link,.skip-link{display:none}html{scroll-behavior:auto}body{background:white;color:#111}.shell{width:100%}.hero{background:white!important;color:#111;padding:0;border-radius:0}.hero:after{display:none}.hero p,.hero .eyebrow,.hero-side p{color:#333}.hero .collection-badge{color:#111;border-color:#777}.metrics,.overview-grid,.finding-brief,.roadmap{display:block}.metric,.panel,.finding,.roadmap li{box-shadow:none;background:white;color:#111;break-inside:avoid;margin:12px 0}.metric small,.metric>span{color:#333}.finding-details{break-inside:auto}}
+"""
+    script = """
+const buttons = Array.from(document.querySelectorAll('.bar-filter'));
+const rows = Array.from(document.querySelectorAll('.finding'));
+const search = document.getElementById('finding-search');
+const source = document.getElementById('source-filter');
+const category = document.getElementById('category-filter');
+const status = document.getElementById('filter-status');
+const empty = document.getElementById('no-results');
+let severity = '';
+function update() {
+  const term = search.value.trim().toLowerCase();
+  let shown = 0;
+  rows.forEach(row => {
+    const visible = (!severity || row.dataset.severity === severity)
+      && (!source.value || row.dataset.source === source.value)
+      && (!category.value || row.dataset.category === category.value)
+      && (!term || row.dataset.search.includes(term));
+    row.hidden = !visible;
+    if (visible) shown++;
+  });
+  empty.hidden = shown !== 0 || rows.length === 0;
+  status.textContent = severity || term || source.value || category.value
+    ? `Showing ${shown} of ${rows.length} findings${severity ? ' / ' + severity : ''}`
+    : 'Showing all findings';
+}
+buttons.forEach(button => button.addEventListener('click', () => {
+  const selected = button.getAttribute('aria-pressed') === 'true';
+  buttons.forEach(item => item.setAttribute('aria-pressed', 'false'));
+  severity = selected ? '' : button.dataset.severity;
+  if (severity) button.setAttribute('aria-pressed', 'true');
+  update();
+}));
+search.addEventListener('input', update);
+source.addEventListener('change', update);
+category.addEventListener('change', update);
+document.getElementById('clear-filter').addEventListener('click', () => {
+  severity = ''; search.value = ''; source.value = ''; category.value = '';
+  buttons.forEach(item => item.setAttribute('aria-pressed', 'false'));
+  update();
+});
+const theme = document.getElementById('theme-toggle');
+theme.addEventListener('click', () => {
+  const dark = document.documentElement.dataset.theme !== 'dark';
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  theme.setAttribute('aria-pressed', String(dark));
+});
+update();
+"""
+    script_hash = base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode("ascii")
+    policy = f"default-src 'none'; script-src 'sha256-{script_hash}'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+    status = report["collection_status"]
+    return (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        f"<meta http-equiv='Content-Security-Policy' content=\"{policy}\">"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'><title>PQC Inventory Report</title>"
+        f"<style>{style}</style></head><body><a class='skip-link' href='#findings'>Skip to findings</a>"
+        "<header class='topbar'><div class='shell'><a class='brand' href='#overview'><span class='brand-mark' aria-hidden='true'>PQ</span>"
+        "PQC Inventory<small>FIELD REPORT</small></a><nav class='nav-links' aria-label='Report navigation'>"
+        "<a href='#coverage'>Coverage</a><a href='#findings'>Findings</a><a href='#next-steps'>Next steps</a>"
+        "<button id='theme-toggle' class='button' type='button' aria-pressed='false'>Dark mode</button></nav></div></header>"
+        "<main id='overview' class='shell'><section class='hero' aria-labelledby='report-title'><div>"
+        "<p class='eyebrow'>Evidence first. Migration minded.</p><h1 id='report-title'>Cryptography,<br>in focus.</h1>"
+        "<p class='hero-description'>A clearer view of your cryptographic inventory.<br>Explore observations, understand collection gaps, and plan what comes next.</p></div>"
+        f"<div class='hero-side'><span class='collection-badge status-{esc(status)}'>Collection: {esc(status)}</span>"
+        "<p>The collection status is not a readiness score. Unknown coverage is not compliant.</p>"
+        "<a class='hero-link' href='#findings'>Explore the findings <span aria-hidden='true'>&rarr;</span></a></div></section>"
+        f"<div class='run-meta'><span>Read-only inventory &middot; v{esc(report['version'])}</span>"
+        f"<span>Generated {esc(report['generated_utc'])}</span><span>Run <code>{esc(report['run_id'])}</code></span></div>"
+        f"<section class='metrics' aria-label='Inventory facts'>{metrics}</section>"
+        "<div id='coverage' class='section-heading'><div><p class='section-label'>01 / Understand the scope</p>"
+        "<h2>Start with the evidence.</h2><p>What was collected matters as much as what was found.</p></div></div>"
+        "<div class='overview-grid'><section class='panel' aria-labelledby='coverage-title'><h2 id='coverage-title'>Collection coverage</h2>"
+        "<p class='panel-intro'>Complete means the declared collection policy finished, not complete cryptographic coverage.</p>"
+        f"<div class='source-cards'>{coverage_html}</div><details class='scope-details'><summary>Declared scope &amp; report integrity</summary>"
+        f"<ul>{scope_html}</ul><p class='muted'>Schema {esc(report['schema_version'])}. Verify {esc(report['integrity_manifest'])} before consuming artifacts.</p></details></section>"
+        "<section class='panel' aria-labelledby='mix-title'><h2 id='mix-title'>The observation mix</h2>"
+        "<p class='panel-intro'>Actual finding counts, not a measure of compliance or confirmed exposure.</p>"
+        f"{breakdown('by_category', 'By category')}<div class='breakdown-small'>{breakdown('by_crypto_purpose', 'By purpose')}"
+        f"{breakdown('by_confidence', 'By confidence')}</div></section></div>"
+        "<section id='findings' class='findings-section' aria-labelledby='findings-title'><div class='section-heading'><div>"
+        "<p class='section-label'>02 / Explore the observations</p><h2 id='findings-title'>Your triage workspace.</h2>"
+        "<p>Select a severity to filter. Search observations, then open the evidence or migration playbook.</p></div></div>"
+        f"<div class='chart' aria-label='Filter findings by severity'>{severity_chart}</div>"
+        "<div class='toolbar' role='search' aria-label='Filter findings'><div class='search-control'><label for='finding-search'>Search observations</label>"
+        "<input id='finding-search' type='search' placeholder='Rule, algorithm, location, evidence...' autocomplete='off'></div>"
+        "<div class='select-control'><label for='source-filter'>Source</label><select id='source-filter'><option value=''>All sources</option>"
+        f"{source_options}</select></div><div class='select-control'><label for='category-filter'>Category</label>"
+        f"<select id='category-filter'><option value=''>All categories</option>{category_options}</select></div>"
+        "<button id='clear-filter' class='button' type='button'>Clear filters</button></div>"
+        "<div class='filter-caption'><span id='filter-status' role='status' aria-live='polite'>Showing all findings</span>"
+        "<span>Highest severity first &middot; candidates, not verified vulnerabilities</span></div>"
+        "<noscript><p class='panel-intro'>JavaScript is disabled. All findings remain available; interactive filters and theme switching require JavaScript.</p></noscript>"
+        f"<div class='findings-list'>{''.join(cards)}</div>"
+        "<div id='no-results' class='empty-state' hidden><span class='empty-symbol' aria-hidden='true'>&#8981;</span>"
+        "<h3>No matching observations</h3><p>Try a broader search or clear the filters.</p></div>"
+        + ("" if findings else "<div class='empty-state'><span class='empty-symbol' aria-hidden='true'>&#8981;</span><h3>No observations in this report</h3><p>Review collection status, exclusions and limitations before interpreting an absence of findings.</p></div>")
+        + "</section><section id='next-steps' class='next-section' aria-labelledby='next-title'><p class='section-label'>03 / Move forward deliberately</p>"
+        "<h2 id='next-title'>Prioritized next steps</h2><p class='panel-intro'>Turn observations into owner-validated decisions, not automatic changes.</p>"
+        f"<ol class='roadmap'>{next_steps}</ol><details class='limitations'><summary>Known limitations &amp; safety boundaries</summary>"
+        f"<ul>{limitations}</ul></details></section>"
+        "<footer class='report-footer'><span>PQC Inventory Report &middot; an inventory aid, not a compliance certification.</span>"
+        "<nav aria-label='Report exports'><a href='findings.json'>JSON data</a><a href='report.md'>Markdown</a>"
+        "<a href='report-manifest.json'>Integrity manifest</a></nav></footer></main>"
+        f"<script>{script}</script></body></html>"
+    )
+
+
 def _write_report(findings, outdir, scope, coverage=None, *, experimental_scripts=False):
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -1168,55 +1446,7 @@ def _write_report(findings, outdir, scope, coverage=None, *, experimental_script
             md.append(f"- Reference: {f['reference']}")
         md.append("")
     write_text_atomic(outdir / "report.md", "\n".join(md))
-    levels = SEVERITIES
-    counts = {level: sum(f["severity"] == level for f in findings) for level in levels}
-    max_count = max(counts.values(), default=0)
-    chart = "".join(f"<button class='bar-filter severity-{level}' type='button' data-severity='{level}' aria-pressed='false' aria-label='Filter by {level}: {counts[level]} findings'><span>{level.title()} <b>{counts[level]}</b></span><span class='track'><span style='width:{round(counts[level] * 100 / max_count) if max_count else 0}%'></span></span></button>" for level in levels if counts[level])
-    rows = []
-    for f in findings:
-        esc = lambda value: html.escape(str(value), quote=True)
-        subject = f.get("resource_id") or f"{f.get('file', '')}:{f.get('line', '')}:{f.get('column', '')}"
-        row = (
-            f"<tr data-severity='{esc(f['severity'])}'><td><span class='badge severity-{esc(f['severity'])}'>{esc(f['severity'])}</span></td>"
-            f"<td>{esc(f['rule'])}<small>{esc(f['source'])} · {esc(f['status'])}</small><code>{esc(f['id'])}</code>"
-            f"<small>{esc(f['category'])} / {esc(f['crypto_purpose'])} / {esc(f['confidence'])}</small>"
-            f"<small>Algorithm: {esc(f['algorithm'] or 'unknown/not applicable')}</small></td>"
-            f"<td><code>{esc(subject)}</code></td><td><strong>Risk</strong><p>{esc(f['risk'])}</p>"
-            f"<strong>Remediation</strong><p>{esc(f['recommendation'])}</p>"
-        )
-        if f["scripts"]:
-            row += (
-                f"<p><strong>Possible risk if run:</strong> {esc(f['scripts']['possible_risk'])}</p>"
-                f"<p><a href='{esc(f['scripts']['remediate'])}'>Remediation script (dry-run by default)</a> · "
-                f"<a href='{esc(f['scripts']['undo'])}'>Undo script</a></p>"
-            )
-        else:
-            row += f"<p>{esc(f['automation_note'])}</p>"
-        if f.get("reference"):
-            row += f"<p><a rel='noreferrer' href='{esc(f['reference'])}'>Reference guidance</a></p>"
-        row += (
-            f"<details><summary>Evidence</summary><pre>{esc(json.dumps(f.get('evidence'), ensure_ascii=False, indent=2))}</pre></details>"
-            f"<details><summary>Migration planning (unknown until triaged)</summary><pre>{esc(json.dumps(f['planning'], indent=2))}</pre></details>"
-            f"<details><summary>Candidate migration playbook (not automatic)</summary><pre>{esc(json.dumps(f['migration_plan'], indent=2))}</pre></details></td></tr>"
-        )
-        rows.append(row)
-    rows = "".join(rows)
-    page = """<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width'><title>PQC Inventory Report</title><style>
-body{font:16px/1.5 system-ui,sans-serif;max-width:1280px;margin:2rem auto;padding:0 1rem;color:#17233b}h1{line-height:1.2}.note{padding:1rem;background:#fff3cd;border-left:4px solid #b7791f}.chart{display:flex;flex-wrap:wrap;gap:.65rem;margin:1.25rem 0}.bar-filter{font:inherit;text-align:left;background:#f5f8fc;border:1px solid #cbd5e1;border-radius:8px;padding:.65rem;min-width:145px;cursor:pointer}.bar-filter[aria-pressed=true]{outline:3px solid #2563eb}.bar-filter:focus-visible,button:focus-visible,a:focus-visible,summary:focus-visible{outline:3px solid #2563eb;outline-offset:2px}.track{display:block;height:9px;background:#dce4ef;border-radius:8px;margin-top:.4rem;overflow:hidden}.track span{display:block;height:100%;background:#4779bd}.severity-high .track span{background:#b42318}.severity-medium .track span{background:#c77700}.severity-review .track span{background:#4779bd}.severity-info .track span{background:#16836b}.severity-unknown .track span{background:#667085}.severity-critical .track span{background:#6f1010}.toolbar{margin:1rem 0}#clear-filter{font:inherit;padding:.45rem .7rem;cursor:pointer}table{border-collapse:collapse;width:100%}th,td{text-align:left;vertical-align:top;padding:.7rem;border-bottom:1px solid #ccd5e2}th{background:#edf3fa;position:sticky;top:0}td p{margin:.2rem 0 .7rem}td small{display:block;color:#526174}code,pre{overflow-wrap:anywhere;white-space:pre-wrap}pre{background:#f5f8fc;padding:.6rem;max-height:18rem;overflow:auto}.badge{display:inline-block;padding:.1rem .5rem;border-radius:1rem;background:#e8eef8;text-transform:capitalize}.badge.severity-high,.badge.severity-critical{background:#fee4e2;color:#8f1710}.badge.severity-medium{background:#fff0d6;color:#754300}.badge.severity-info{background:#dcf4ed;color:#075e4e}a{color:#1454a3}@media(max-width:760px){table,tbody,tr,td{display:block}thead{position:absolute;width:1px;height:1px;overflow:hidden}tr{padding:.5rem 0;border-bottom:2px solid #aeb9c8}td{border:0;padding:.3rem}}
-</style><h1>PQC Inventory Report</h1><p>Generated """ + html.escape(report["generated_utc"]) + " · Read-only · " + str(len(findings)) + " findings</p><p class='note'>Inventory aid only. Unknown coverage is not compliant; validate effective behavior and interoperability.</p><h2>Findings by severity</h2><p>Select a bar to filter findings. Select it again or use Clear filter to show all.</p><div class='chart' aria-label='Clickable findings chart by severity'>" + chart + "</div><div class='toolbar'><button id='clear-filter' type='button'>Clear filter</button> <span id='filter-status' aria-live='polite'>Showing all findings</span></div><table><thead><tr><th>Severity</th><th>Check</th><th>Resource / location</th><th>Risk, remediation, and evidence</th></tr></thead><tbody>" + rows + "</tbody></table><script>document.querySelectorAll('.bar-filter').forEach(button=>button.addEventListener('click',()=>{const selected=button.getAttribute('aria-pressed')==='true';document.querySelectorAll('.bar-filter').forEach(item=>item.setAttribute('aria-pressed','false'));const severity=selected?'':button.dataset.severity;if(severity)button.setAttribute('aria-pressed','true');let shown=0;document.querySelectorAll('tbody tr').forEach(row=>{const visible=!severity||row.dataset.severity===severity;row.hidden=!visible;if(visible)shown++});document.getElementById('filter-status').textContent=severity?`Showing ${shown} ${severity} findings`:'Showing all findings'}));document.getElementById('clear-filter').addEventListener('click',()=>{document.querySelectorAll('.bar-filter').forEach(item=>item.setAttribute('aria-pressed','false'));document.querySelectorAll('tbody tr').forEach(row=>row.hidden=false);document.getElementById('filter-status').textContent='Showing all findings'});</script></html>"
-    overview_html = "".join(
-        f"<h2>{html.escape(title)}</h2><ul>" + "".join(f"<li>{html.escape(line)}</li>" for line in lines) + "</ul>"
-        for title, lines in sections
-    )
-    page = page.replace("<h2>Findings by severity</h2>", overview_html + "<h2>Findings by severity</h2>")
-    page = page.replace("</style>", "[hidden]{display:none!important}</style>")
-    page = page.replace("<table><thead>", "<table><caption>Findings, highest severity first</caption><thead>")
-    page = page.replace("<th>", "<th scope='col'>")
-    script = re.search(r"<script>(.*?)</script>", page, re.S).group(1)
-    script_hash = base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode("ascii")
-    policy = f"default-src 'none'; script-src 'sha256-{script_hash}'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
-    page = page.replace("<meta charset='utf-8'>", f"<meta charset='utf-8'><meta http-equiv='Content-Security-Policy' content=\"{policy}\">")
-    write_text_atomic(outdir / "report.html", page)
+    write_text_atomic(outdir / "report.html", _html_report(report))
     return report
 
 
