@@ -637,16 +637,17 @@ def scan_repo(root, exclude_paths=(), *, timeout=DEFAULT_TIMEOUT,
                         analysis["diagnostics"].append({"path": str(relative), "reason": reason})
                 else:
                     analysis["analyzed_files"] += 1
-                lexical = list(findings[file_findings_start:])
+                lexical_by_line = {}
+                for lexical_finding in findings[file_findings_start:]:
+                    lexical_by_line.setdefault(lexical_finding["line"], []).append(lexical_finding)
                 for observation in observations:
                     if time.monotonic() >= deadline:
                         return halt("collection-timeout", relative, file_in_progress=True)
                     if observation["rule"] == "crypto-api-review":
                         analysis["unresolved_calls"] += 1
                     overlaps = [
-                        previous for previous in lexical
-                        if previous["line"] == observation["line"]
-                        and previous["column"] < observation["end_column"]
+                        previous for previous in lexical_by_line.get(observation["line"], ())
+                        if previous["column"] < observation["end_column"]
                         and observation["column"] < previous["end_column"]
                         and previous["rule"] in ("weak-hash", "legacy-tls", "classical-signature", "classical-key-exchange")
                     ]
@@ -661,10 +662,10 @@ def scan_repo(root, exclude_paths=(), *, timeout=DEFAULT_TIMEOUT,
                         previous.update({"analysis": observation["analysis"], "status": observation["status"],
                                          "rule": observation["rule"], "severity": observation["severity"],
                                          "recommendation": recommendation})
-                        lexical.remove(previous)
+                        lexical_by_line[observation["line"]].remove(previous)
                         for duplicate in overlaps[1:]:
                             findings.remove(duplicate)
-                            lexical.remove(duplicate)
+                            lexical_by_line[observation["line"]].remove(duplicate)
                     else:
                         if len(findings) >= max_findings:
                             return halt("finding-limit-reached", relative, file_in_progress=True)
