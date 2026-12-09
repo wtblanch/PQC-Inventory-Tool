@@ -22,10 +22,11 @@ from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 from pqc_migrations import migration_plan
+from pqc_python import MAX_AST_BYTES, MAX_AST_NODES, MAX_VALUE_DEPTH, analyze_python, observation_metadata, source_lines
 
-VERSION = "0.4.0"
-SCHEMA_VERSION = "2.2"
-SUPPORTED_REPORT_SCHEMAS = ("2.1", SCHEMA_VERSION)
+VERSION = "0.5.0"
+SCHEMA_VERSION = "2.3"
+SUPPORTED_REPORT_SCHEMAS = ("2.1", "2.2", SCHEMA_VERSION)
 UUID_PATTERN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 MAX_FILE_BYTES = 2_000_000
 MAX_AZURE_PAGES = 100
@@ -82,7 +83,7 @@ SKIP_DIRS = {".git", ".hg", ".svn", "node_modules", "vendor", "target", "dist", 
 RULES = [
     ("private-key-file", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----"), "high", "A private-key header was observed, not verified key material. Confirm whether this is real material or a harmless string/test fixture; rotate exposed credentials through the owning process."),
     ("classical-key-exchange", re.compile(r"\b(?:RSA(?:CryptoServiceProvider|OpenSsl|[._](?:Create|GenerateKey|generate_private_key|generate_public_key|generate_key_ex|new|public_encrypt|private_decrypt))?|DSA|DH|ECDH(?:E|_compute_key|\.Create)?|ECDiffieHellman(?:\.Create)?|X25519|X448|secp(?:256|384|521)r1|rsaEncryption|RSASSA-PSS)\b", re.I), "review", "Classical public-key use may be quantum-vulnerable depending on purpose. Trace actual use and protocol; inventory evidence alone does not establish exposure."),
-    ("classical-signature", re.compile(r"\b(?:ECDSA(?:[._](?:Create|SignData|generate_private_key|sign|verify))?|Ed25519(?:PrivateKey|PublicKey)?|Ed448(?:PrivateKey|PublicKey)?|SHA(?:256|384|512)with(?:RSA|ECDSA)|RS(?:256|384|512)|ES(?:256|384|512)|EVP_PKEY_(?:RSA|EC|ED25519)|ec\.generate_private_key)\b", re.I), "review", "Potential classical signature reference. Confirm signing or verification use, certificate/dependency lifetime, and standardized PQ signature compatibility; a regex observation is not confirmed vulnerable use."),
+    ("classical-signature", re.compile(r"\b(?:ECDSA(?:[._](?:Create|SignData|generate_private_key|sign|verify))?|Ed25519(?:PrivateKey|PublicKey)?|Ed448(?:PrivateKey|PublicKey)?|SHA(?:256|384|512)with(?:RSA|ECDSA)|RS(?:256|384|512)|ES(?:256|384|512)|EVP_PKEY_(?:RSA|EC|ED25519)|ec\.generate_private_key)\b", re.I), "review", "Potential classical signature reference. Confirm signing or verification use, certificate/dependency lifetime, and standardized PQ signature compatibility; an inventory observation is not confirmed vulnerable use."),
     ("legacy-tls", re.compile(r"TLSv?1\.[01]\b|TLSv1\b(?!\.)|SslProtocols\.(?:Tls(?:11)?|Default)\b|\bTLS_1_[01]\b|\bVersionTLS1[01]\b", re.I), "high", "Review protocol policy and supported clients. Prefer currently supported TLS configurations; PQ key exchange specifically requires a supported TLS 1.3 path."),
     ("weak-hash", re.compile(r"\b(?:MD5|SHA-?1)\b", re.I), "review", "Determine whether this is security-sensitive use or a compatibility/checksum reference; replace security-sensitive uses with current approved algorithms."),
     ("obsolete-pqc-draft", re.compile(r"\b(?:Kyber-?\d{3}|Dilithium[0-9-]*|SPHINCS\+?)\b", re.I), "review", "Check whether this refers to a pre-standard draft or a current standardized implementation; confirm algorithm and encoding against current standards."),
@@ -114,6 +115,13 @@ class ScanResult(list):
     def finish(self):
         if self.coverage["failed"] or self.coverage["collection_errors"]:
             self.coverage["status"] = "partial" if self.coverage["scanned"] else "failed"
+        analysis = self.coverage.get("analysis")
+        if analysis:
+            python = analysis["python_ast"]
+            python["status"] = (
+                "not-applicable" if not python["attempted_files"] else
+                "partial" if python["fallback_files"] or python["unresolved_calls"] else "complete"
+            )
         return self
 
 
@@ -485,6 +493,13 @@ def scan_repo(root, exclude_paths=(), *, timeout=DEFAULT_TIMEOUT,
     if not root.is_dir():
         raise ValueError(f"Repository path is not a directory: {root}")
     findings = ScanResult("repository", root)
+    findings.coverage["analysis"] = {
+        "lexical_files": 0,
+        "python_ast": {"status": "not-applicable", "attempted_files": 0, "analyzed_files": 0,
+                       "fallback_files": 0, "unresolved_calls": 0, "reasons": {}, "diagnostics": [],
+                       "limits": {"max_file_bytes": MAX_AST_BYTES, "max_node_visits": MAX_AST_NODES,
+                                  "max_constant_depth": MAX_VALUE_DEPTH}},
+    }
     findings.coverage["entries_enumerated"] = 0
     findings.coverage["limits"] = {
         "timeout_seconds": _positive_integer(timeout), "max_entries": _positive_integer(max_entries),
@@ -585,7 +600,8 @@ def scan_repo(root, exclude_paths=(), *, timeout=DEFAULT_TIMEOUT,
                 if len(content) > MAX_FILE_BYTES:
                     findings.record("failed", "oversized-file", relative)
                     continue
-                lines = content.decode("utf-8").splitlines()
+                text = content.decode("utf-8")
+                lines = source_lines(text) if path.suffix.lower() == ".py" else text.splitlines()
             except UnicodeDecodeError:
                 findings.record("failed", "invalid-utf8", relative)
                 continue
@@ -597,6 +613,7 @@ def scan_repo(root, exclude_paths=(), *, timeout=DEFAULT_TIMEOUT,
                     findings.coverage["discovered"] += 1
                 findings.record("failed", "file-read-error", relative)
                 continue
+            file_findings_start = len(findings)
             for number, line in enumerate(lines, 1):
                 if time.monotonic() >= deadline:
                     return halt("collection-timeout", relative, file_in_progress=True)
@@ -607,6 +624,56 @@ def scan_repo(root, exclude_paths=(), *, timeout=DEFAULT_TIMEOUT,
                         if len(findings) >= max_findings:
                             return halt("finding-limit-reached", relative, file_in_progress=True)
                         findings.append({"source": "repository", "repository_root": str(root), "file": str(relative), "line": number, "column": match.start() + 1, "end_column": match.end() + 1, "rule": rule, "severity": severity, "status": "pattern-match", "evidence": match.group(0), "recommendation": recommendation})
+            findings.coverage["analysis"]["lexical_files"] += 1
+            if path.suffix.lower() == ".py":
+                analysis = findings.coverage["analysis"]["python_ast"]
+                analysis["attempted_files"] += 1
+                # Allow enrichment of existing lexical observations even at the finding limit.
+                observations, reason = analyze_python(text, deadline=deadline, max_findings=max_findings)
+                if reason:
+                    analysis["fallback_files"] += 1
+                    analysis["reasons"][reason] = analysis["reasons"].get(reason, 0) + 1
+                    if len(analysis["diagnostics"]) < 100:
+                        analysis["diagnostics"].append({"path": str(relative), "reason": reason})
+                else:
+                    analysis["analyzed_files"] += 1
+                lexical = list(findings[file_findings_start:])
+                for observation in observations:
+                    if time.monotonic() >= deadline:
+                        return halt("collection-timeout", relative, file_in_progress=True)
+                    if observation["rule"] == "crypto-api-review":
+                        analysis["unresolved_calls"] += 1
+                    overlaps = [
+                        previous for previous in lexical
+                        if previous["line"] == observation["line"]
+                        and previous["column"] < observation["end_column"]
+                        and observation["column"] < previous["end_column"]
+                        and previous["rule"] in ("weak-hash", "legacy-tls", "classical-signature", "classical-key-exchange")
+                    ]
+                    recommendation = (
+                        "A recognized Python crypto API has an unresolved algorithm or configuration. "
+                        "Trace its inputs, actual library identity, callers and runtime behavior; no vulnerable algorithm is established."
+                        if observation["rule"] == "crypto-api-review" else
+                        next(rule[3] for rule in RULES if rule[0] == observation["rule"])
+                    )
+                    if overlaps:
+                        previous = overlaps[0]
+                        previous.update({"analysis": observation["analysis"], "status": observation["status"],
+                                         "rule": observation["rule"], "severity": observation["severity"],
+                                         "recommendation": recommendation})
+                        lexical.remove(previous)
+                        for duplicate in overlaps[1:]:
+                            findings.remove(duplicate)
+                            lexical.remove(duplicate)
+                    else:
+                        if len(findings) >= max_findings:
+                            return halt("finding-limit-reached", relative, file_in_progress=True)
+                        findings.append({"source": "repository", "repository_root": str(root), "file": str(relative),
+                                         **observation, "recommendation": recommendation})
+                if reason in ("collection-timeout", "finding-limit-reached"):
+                    return halt(reason, relative, file_in_progress=True)
+                if time.monotonic() >= deadline:
+                    return halt("collection-timeout", relative, file_in_progress=True)
             findings.coverage["scanned"] += 1
     return finish()
 
@@ -619,6 +686,7 @@ def finding_risk(f):
         "classical-signature": "Confirmed classical signature use will need a migration plan for future forgery resistance; this token alone does not establish use or a vulnerability.",
         "legacy-tls": "Older protocol settings may permit weaker connections or prevent modern cryptographic negotiation, subject to service and client behavior.",
         "weak-hash": "Security-sensitive use may enable forgery or collision attacks; impact depends on whether the hash protects signatures, passwords, integrity, or only checksums.",
+        "crypto-api-review": "A known cryptographic API was referenced, but its algorithm or configuration could not be resolved statically. Actual use and exposure remain unknown.",
         "obsolete-pqc-draft": "A pre-standard algorithm or encoding may lack interoperability or current security assurance; the pattern may also be a harmless reference.",
         "keyvault-key-inventory-gap": "Uninspected key algorithms and dependent services leave cryptographic exposure and migration scope unknown.",
         "sql-server-tls-floor": "The configured TLS floor does not show the negotiated key exchange, so harvest-now-decrypt-later exposure and PQC readiness remain unverified.",
@@ -920,6 +988,7 @@ def finding_metadata(finding):
         "classical-signature": ("classical-quantum-exposure", "signature"),
         "legacy-tls": ("protocol-hygiene", "transport-protocol"),
         "weak-hash": ("hash-hygiene", "hash-purpose-unconfirmed"),
+        "crypto-api-review": ("inventory-gap", "crypto-purpose-unconfirmed"),
         "obsolete-pqc-draft": ("migration-interoperability", "pqc-draft-reference"),
         "sql-server-tls-floor": ("protocol-hygiene", "transport-protocol-floor"),
         "apim-legacy-tls-flags": ("protocol-hygiene", "transport-protocol-flags"),
@@ -950,9 +1019,12 @@ def finding_metadata(finding):
             purpose = "key-agreement-reference"
         elif algorithm == "DSA":
             purpose = "signature"
+    syntax = observation_metadata(finding.get("analysis"))
+    if syntax and syntax[0] == finding["rule"] and finding["source"] == "repository":
+        _, algorithm, purpose = syntax
     return {
         "category": category, "crypto_purpose": purpose, "algorithm": algorithm,
-        "confidence": "heuristic-reference" if finding["source"] == "repository" else (
+        "confidence": ("syntax-resolved-api" if syntax and syntax[0] == finding["rule"] else "heuristic-reference") if finding["source"] == "repository" else (
             "unknown" if finding["status"] in ("tls-settings-unknown", "inventory-only", "not-exposed-by-inventory") else "observed-configuration"),
         "planning": {
             "owner": "unknown", "triage": "unreviewed",
@@ -1099,6 +1171,17 @@ def _html_report(report):
             for reason, count in sorted(source.get("reasons", {}).items())
         )
         notes = f"<ul class='collection-notes' aria-label='Collection reasons'>{reasons}</ul>" if reasons else ""
+        if source.get("analysis"):
+            python = source["analysis"]["python_ast"]
+            notes += (
+                f"<p class='panel-intro'>Python AST analysis: <strong>{esc(python['status'])}</strong>; "
+                f"{esc(python['analyzed_files'])} analyzed, {esc(python['fallback_files'])} lexical fallback, "
+                f"{esc(python['unresolved_calls'])} unresolved API calls. Other languages: lexical patterns only.</p>"
+                "<ul class='collection-notes' aria-label='Python analysis reasons'>"
+                + "".join(f"<li>{esc(pretty(reason))}: <b>{esc(count)}</b></li>"
+                          for reason, count in sorted(python["reasons"].items()))
+                + "</ul>"
+            )
         coverage_cards.append(
             f"<article class='source-card'><div class='source-heading'><h3>{esc(pretty(source['source']))}</h3>"
             f"<span class='collection-badge status-{esc(status)}'>{esc(status)}</span></div>"
@@ -1115,6 +1198,7 @@ def _html_report(report):
         "classical-signature": "Classical signature reference",
         "legacy-tls": "Legacy TLS reference",
         "weak-hash": "Hash purpose needs review",
+        "crypto-api-review": "Cryptographic API needs review",
         "private-key-file": "Possible private-key material",
         "obsolete-pqc-draft": "PQC draft interoperability review",
         "sql-server-tls-floor": "SQL server TLS floor",
@@ -1149,6 +1233,8 @@ def _html_report(report):
         subject = finding.get("resource_id") or f"{finding.get('file', '')}:{finding.get('line', '')}:{finding.get('column', '')}"
         search = " ".join(str(finding.get(key, "")) for key in (
             "rule", "source", "status", "category", "crypto_purpose", "algorithm", "evidence")) + " " + subject
+        if finding["confidence"] == "syntax-resolved-api":
+            search += " " + finding["analysis"]["api"]
         planning = "".join(
             f"<div><dt>{esc(pretty(key))}</dt><dd>{esc(value)}</dd></div>"
             for key, value in finding["planning"].items()
@@ -1165,6 +1251,11 @@ def _html_report(report):
             f"<a rel='noreferrer' href='{esc(finding['reference'])}'>Reference guidance &rarr;</a>"
             if finding.get("reference") else ""
         )
+        syntax = (
+            f"<p class='muted'>Python AST API: <code>{esc(finding['analysis']['api'])}</code>"
+            " &middot; syntax observation, not confirmed execution.</p>"
+            if finding["confidence"] == "syntax-resolved-api" else ""
+        )
         cards.append(
             f"<article class='finding severity-{severity}' id='{esc(finding['id'])}' "
             f"data-severity='{severity}' data-source='{esc(finding['source'])}' data-category='{esc(finding['category'])}' data-search='{esc(search.lower())}'>"
@@ -1176,7 +1267,7 @@ def _html_report(report):
             f"<p class='finding-subject'><code>{esc(subject)}</code></p>"
             f"<div class='finding-meta'><span>{esc(pretty(finding['category']))}</span>"
             f"<span>{esc(pretty(finding['crypto_purpose']))}</span><span>{esc(pretty(finding['confidence']))}</span>"
-            f"<span>{esc(pretty(finding['status']))}</span></div>"
+            f"<span>{esc(pretty(finding['status']))}</span></div>{syntax}"
             f"<div class='finding-brief'><section><h4>Risk context</h4><p>{esc(finding['risk'])}</p></section>"
             f"<section><h4>Remediation guidance</h4><p>{esc(finding['recommendation'])}</p></section></div>{automation}"
             f"<div class='finding-details'><details><summary>Minimized evidence</summary><pre>{esc(json.dumps(finding.get('evidence'), ensure_ascii=False, indent=2))}</pre></details>"
@@ -1388,7 +1479,9 @@ def _write_report(findings, outdir, scope, coverage=None, *, experimental_script
             "Complete collection means the declared policy finished, not complete cryptographic coverage. Unknown is not compliant.",
             "Excluded directories are pruned; files inside them are not discovered or counted. Unsupported extensions and links are intentionally excluded. Eligible oversized/unreadable files make collection incomplete.",
             "Regex references are heuristic, not confirmed use or vulnerabilities. Full-line comments are skipped; strings, inline comments and documentation can still match.",
-            "No TLS handshakes, key enumeration, data-flow/dependency resolution, external services or client interoperability checks are performed.",
+            "Python AST observations resolve selected imported APIs, aliases and bounded constants without executing source. They do not prove execution, library identity, whole-program data flow or caller reachability. Other languages remain lexical-only.",
+            "Python parsing failures and AST resource limits retain lexical findings and appear as partial analysis coverage; complete collection does not imply complete syntax analysis. Unresolved recognized selectors are unknown API-review findings, never assumed-safe algorithms.",
+            "No TLS handshakes, key enumeration, whole-program data-flow/dependency resolution, external services or client interoperability checks are performed.",
             "Resource Graph can lag and pagination is not an immutable snapshot. Local traversal does not follow observed links/reparse points but is not a snapshot of a concurrently or adversarially modified filesystem.",
             "APIM full-map writes have a residual concurrent-write race; no If-Match protection is documented for service update. SQL read/check/write is also not atomic.",
             "Only this run's linked scripts correspond to this report. Prior run directories and rollback states are retained, never silently replaced; do not use old scripts as current recommendations.",
@@ -1396,7 +1489,7 @@ def _write_report(findings, outdir, scope, coverage=None, *, experimental_script
             "Migration playbooks are candidate guidance, not validated applicability or automatic conversion. Separate helper checks/canaries and endpoint probes require explicit execution; no helper is run by a scan.",
         ],
         "prioritized_next_steps": [
-            "1. Resolve failed/partial collection and review exclusions before interpreting absence of findings.",
+            "1. Resolve failed/partial collection and Python analysis gaps, and review exclusions before interpreting absence of findings.",
             "2. Triage possible real private-key material with its owner; do not copy it into tickets or reports.",
             "3. Validate observed legacy TLS/hash hygiene and test compatibility before any opt-in changes; these changes do not deliver PQC.",
             "4. Confirm classical cryptographic purposes and owners; prioritize long-lived confidentiality and signature/dependency lifetimes.",
@@ -1418,6 +1511,11 @@ def _write_report(findings, outdir, scope, coverage=None, *, experimental_script
                 for c in coverage
             ],
         ]),
+        ("Repository analysis coverage", [
+            f"Lexical files: {c['analysis']['lexical_files']}; Python AST analysis: {c['analysis']['python_ast']['status']}; "
+            f"details={json.dumps(c['analysis']['python_ast'])}. Other languages: lexical patterns only."
+            for c in coverage if c.get("analysis")
+        ] or ["Python analysis coverage is reported only for collected repository sources."]),
         ("Finding breakdowns", [
             f"{field}: " + (", ".join(f"{key}={value}" for key, value in summary[field].items()) or "none")
             for field in ("by_severity", "by_category", "by_crypto_purpose", "by_confidence")
@@ -1432,6 +1530,8 @@ def _write_report(findings, outdir, scope, coverage=None, *, experimental_script
     for f in findings:
         subject = f.get("resource_id") or f"{f.get('file')}:{f.get('line')}"
         md += [f"## [{_markdown_text(f['severity'])}] {_markdown_text(f['rule'])} — {_markdown_text(subject)}", "", f"- ID: {f['id']}", f"- Source/status: {_markdown_text(f['source'])} / {_markdown_text(f['status'])}", f"- Category/purpose/confidence: {_markdown_text(f['category'])} / {_markdown_text(f['crypto_purpose'])} / {_markdown_text(f['confidence'])}", f"- Algorithm: {_markdown_text(f['algorithm'] or 'unknown/not applicable')}; column: {_markdown_text(f.get('column', 'not applicable'))}", f"- Planning: {_markdown_text(json.dumps(f['planning']))}", f"- Risk: {_markdown_text(f['risk'])}", f"- Evidence: {_markdown_text(json.dumps(f.get('evidence'), ensure_ascii=False)[:500])}", f"- Remediation: {_markdown_text(f['recommendation'])}"]
+        if f["confidence"] == "syntax-resolved-api":
+            md.append(f"- Python AST API: {_markdown_text(f['analysis']['api'])}; syntax observation, not confirmed execution.")
         migration = f["migration_plan"]
         md += ["", f"### Candidate migration: {_markdown_text(migration['title'])}", "",
                f"- Path/kind: {migration['path_id']} / {migration['kind']}; automatic migration: false",
@@ -1494,6 +1594,11 @@ def main(argv=None):
                 print(f"error: {source} collection failed ({type(exc).__name__}); check target and access", file=sys.stderr)
             findings.extend(result)
             coverage.append(result.coverage)
+            python = result.coverage.get("analysis", {}).get("python_ast", {})
+            if python.get("status") == "partial":
+                print("warning: repository Python AST analysis is partial; lexical findings are retained. "
+                      "Inspect analysis fallback reasons and unresolved API calls separately from collection status.",
+                      file=sys.stderr)
         report = write_report(findings, args.out, scope, coverage, experimental_scripts=args.experimental_remediation_scripts)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)

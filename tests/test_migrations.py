@@ -94,18 +94,20 @@ class MigrationPlanTests(unittest.TestCase):
             scanner.verify_report(root)
             self.assertIn("Candidate migration plan", (out / "migration-plan.md").read_text())
 
-    def test_legacy_schema_21_is_accepted_but_embedded_commands_are_ignored(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp, "inventory")
-            report = scanner.write_report([finding()], root, ["fixture"])
-            report["version"], report["schema_version"] = "0.3.0", "2.1"
-            report["findings"][0]["migration_plan"] = {"command": "never-execute-private-value"}
-            rewrite_bundle(root, report)
-            with patch.object(scanner, "_run_bounded_command") as run:
-                exported = migrations.export_plan(root, Path(temp, "migration"))
-                run.assert_not_called()
-            self.assertNotIn("never-execute-private-value", json.dumps(exported))
-            self.assertEqual(exported["plans"][0]["plan"]["path_id"], "application-signature-mldsa")
+    def test_legacy_schemas_are_accepted_but_embedded_commands_are_ignored(self):
+        for version, schema in (("0.3.0", "2.1"), ("0.4.0", "2.2")):
+            with self.subTest(schema=schema), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp, "inventory")
+                report = scanner.write_report([finding()], root, ["fixture"])
+                report["version"], report["schema_version"] = version, schema
+                report["findings"][0]["migration_plan"] = {"command": "never-execute-private-value"}
+                rewrite_bundle(root, report)
+                with patch.object(scanner, "_run_bounded_command") as run:
+                    exported = migrations.export_plan(root, Path(temp, "migration"))
+                    run.assert_not_called()
+                self.assertNotIn("never-execute-private-value", json.dumps(exported))
+                self.assertEqual(exported["plans"][0]["plan"]["path_id"], "application-signature-mldsa")
+                self.assertEqual(exported["inventory_python_ast_status"], "unknown")
 
     def test_missing_ids_tampering_and_existing_outputs_are_refused(self):
         with tempfile.TemporaryDirectory() as temp:

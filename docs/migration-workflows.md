@@ -1,6 +1,6 @@
 # Candidate migration workflows
 
-The scanner attaches a playbook to every finding; `pqc_migrations.py` exports these into a reviewable plan and provides opt-in validation tools. These are candidate migration paths, not automatic changes or proof that a regex observation is production crypto use.
+The scanner attaches a playbook to every finding; `pqc_migrations.py` exports these into a reviewable plan and provides opt-in validation tools. These are candidate migration paths, not automatic changes or proof that a lexical or syntax observation is production crypto use. Export accepts verified report schemas 2.1, 2.2 and 2.3 and retains collection and Python AST analysis status separately. Unresolved Python algorithm selectors stay purpose-review triage; older inventories without AST accounting have unknown analysis coverage.
 
 Documentation was checked on **2026-12-08**. Revalidate service, library, platform and API support before any change. An algorithm standard is not proof that a specific module is FIPS validated, that your service supports it, or that its consumers can interoperate.
 

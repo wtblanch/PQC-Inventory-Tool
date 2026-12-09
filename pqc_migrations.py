@@ -307,8 +307,22 @@ def export_plan(report_dir, output, finding_ids=()):
             or any(report.get(key) != manifest[key] for key in ("run_id", "schema_version", "collection_status"))
             or not isinstance(report.get("scope"), list)
             or any(not isinstance(value, str) or len(value) > 8192 for value in report["scope"])
+            or not isinstance(report.get("coverage", []), list)
+            or any(not isinstance(value, dict) for value in report.get("coverage", []))
             or not isinstance(report.get("findings"), list) or len(report["findings"]) > 20_000):
         raise ValueError("Inventory report does not match the verified bundle contract")
+    python_statuses = []
+    for source in report.get("coverage", []):
+        if source.get("source") != "repository":
+            continue
+        analysis = source.get("analysis")
+        python = analysis.get("python_ast") if isinstance(analysis, dict) else None
+        status = python.get("status") if isinstance(python, dict) else None
+        python_statuses.append(status if status in ("complete", "partial", "not-applicable") else "unknown")
+    python_status = (
+        "partial" if "partial" in python_statuses else "unknown" if "unknown" in python_statuses else
+        "complete" if "complete" in python_statuses else "not-applicable" if report.get("coverage") else "unknown"
+    )
     selected, known = [], set()
     for finding in report["findings"]:
         if (not isinstance(finding, dict) or finding.get("source") not in ("repository", "azure")
@@ -338,9 +352,11 @@ def export_plan(report_dir, output, finding_ids=()):
         "documentation_checked": DOCUMENTATION_CHECKED, "inventory_run_id": report["run_id"],
         "inventory_scope": report["scope"],
         "inventory_collection_status": report["collection_status"],
+        "inventory_python_ast_status": python_status,
         "deployment_authorized": False, "plans": selected,
         "limitations": [
             "Candidate guidance only. Resolve incomplete inventory and unknown ownership/runtime/purpose before deployment.",
+            "Python syntax analysis is bounded, not whole-program proof; other languages remain lexical-only. Review AST gaps separately from collection status.",
             "No commands from the report are executed. This plan is not a signed artifact or proof of application/provider support.",
             "Existing credentials, keys, signatures and ciphertexts are never automatically converted or overwritten.",
         ],
@@ -348,6 +364,7 @@ def export_plan(report_dir, output, finding_ids=()):
     write_text_atomic(output / "migration-plan.json", json.dumps(plan, indent=2) + "\n")
     lines = ["# Candidate migration plan", "", f"Inventory run: {report['run_id']}",
              f"Inventory collection: {report['collection_status']}",
+             f"Inventory Python AST analysis: {python_status}; other languages remain lexical-only.",
              *[f"Inventory scope: {_markdown_text(value)}" for value in report["scope"]],
              f"Documentation checked: {DOCUMENTATION_CHECKED}", "",
              "Planning only; no deployment authorized. Re-check current provider/runtime documentation before changes.",
@@ -376,7 +393,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Candidate migration plans and opt-in validation; never production deployment")
     sub = parser.add_subparsers(dest="command", required=True)
     plan = sub.add_parser("plan", help="export guidance from a verified inventory bundle; no commands executed")
-    plan.add_argument("--report", required=True, help="directory containing a schema 2.1/2.2 inventory and integrity manifest")
+    plan.add_argument("--report", required=True, help="directory containing a schema 2.1/2.2/2.3 inventory and integrity manifest")
     plan.add_argument("--out", required=True, help="new, separate output directory; existing directories are refused")
     plan.add_argument("--finding-id", action="append", default=[], help="select one finding; repeat to select more")
     check = sub.add_parser("check-openssl", help="inspect local OpenSSL capabilities only")

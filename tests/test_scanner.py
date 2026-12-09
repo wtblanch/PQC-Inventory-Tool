@@ -368,7 +368,7 @@ class ScannerTests(unittest.TestCase):
             f = {"source": "repository", "file": "<unsafe>.py", "line": 1, "column": 2, "rule": "classical-signature", "severity": "review", "status": "pattern-match", "evidence": "ECDSA", "recommendation": "<review>", "reference": "javascript:alert(1)"}
             coverage = [{"source": "repository", "target": "fixture", "status": "partial", "failed": 1}]
             report = scanner.write_report([f], temp, ["<scope>"], coverage)
-            self.assertEqual(report["schema_version"], "2.2")
+            self.assertEqual(report["schema_version"], "2.3")
             self.assertEqual(report["collection_status"], "partial")
             for field in ("severity", "category", "crypto_purpose", "confidence"):
                 self.assertEqual(sum(report["summary"][f"by_{field}"].values()), 1)
